@@ -127,7 +127,9 @@ func (h *ReadReceiptHandler) Handle(ctx context.Context, item *kafka.MessageItem
 		}}); err != nil {
 			return err
 		}
-		notify = msg.SenderID != "" && msg.SenderID != e.UserID
+		// 只给私聊推回执：群聊已读仅用于水位/未读数，逐个推会造成广播风暴且前端不展示。
+		notify = conv.ConvType == domainconversation.PrivateChat &&
+			msg.SenderID != "" && msg.SenderID != e.UserID
 		return nil
 	})
 	if err != nil {
