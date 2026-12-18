@@ -131,6 +131,9 @@ func (ma *MessageApplication) HandleSendMessage(ctx context.Context, conversatio
 		return messagecache.DedupEntry{}, err
 	}
 
+	if err := ma.authorizeAttachment(ctx, dto); err != nil {
+		return messagecache.DedupEntry{}, err
+	}
 	payload, err := json.Marshal(dto)
 	if err != nil {
 		return messagecache.DedupEntry{}, err
@@ -177,6 +180,23 @@ func (ma *MessageApplication) getConversationInfo(ctx context.Context, conversat
 		}
 		return info, nil
 	}
+}
+
+func (ma *MessageApplication) authorizeAttachment(ctx context.Context, dto SendMessageDTO) error {
+	switch domainmessage.MessageType(dto.Type) {
+	case domainmessage.Image, domainmessage.Video, domainmessage.File:
+		if dto.FileID == "" {
+			return errors.New("缺少附件标识")
+		}
+		ok, err := ma.messageAttachmentsRepository.CanReference(ctx, dto.SenderID, dto.FileID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("附件已失效或无权发送")
+		}
+	}
+	return nil
 }
 
 func (ma *MessageApplication) authorizeSend(ctx context.Context, info *conversationcache.ConversationInfo, senderID string) error {

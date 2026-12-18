@@ -174,6 +174,11 @@ func (m *MessageHandler) flushBatch(ctx context.Context, convID string, items []
 		return
 	}
 
+	m.persistItems(ctx, convID, validItems, true)
+}
+
+// 逐条降级复用相同的事务和附件校验，避免批量失败后写出没有附件的消息。
+func (m *MessageHandler) persistItems(ctx context.Context, convID string, validItems []*kafka.MessageItem, allowFallback bool) {
 	ids := make([]string, len(validItems))
 	hashOf := make(map[string]string, len(validItems))
 
@@ -328,6 +333,24 @@ func (m *MessageHandler) flushBatch(ctx context.Context, convID string, items []
 		if err := m.messageRepository.WithTx(tx).CreateNewMessages(ctx, messages); err != nil {
 			return err
 		}
+		// 批量共享锁持有到提交，和孤儿清理的状态更新互斥。
+		if len(attachments) > 0 {
+			seen := make(map[string]bool, len(attachments))
+			ids := make([]string, 0, len(attachments))
+			for _, att := range attachments {
+				if !seen[att.FileID] {
+					ids = append(ids, att.FileID)
+					seen[att.FileID] = true
+				}
+			}
+			ok, err := m.fileRepository.WithTx(tx).LockUploaded(ctx, ids...)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("附件文件已失效")
+			}
+		}
 		if err := m.messageAttachmentsRepository.WithTx(tx).CreateBatch(ctx, attachments); err != nil {
 			return err
 		}
@@ -346,95 +369,15 @@ func (m *MessageHandler) flushBatch(ctx context.Context, convID string, items []
 	})
 	metrics.ObserveKafkaDBTransaction("flush_batch", len(validItems), txStartedAt, err)
 	if err != nil {
-		// 批量写入失败，降级为逐条写入
+		if !allowFallback {
+			item := validItems[0]
+			log.Printf("逐条落库失败：clientMsgID=%s err=%v", getHeaderFromConsumeMessage(item, "event_id"), err)
+			item.Complete()
+			return
+		}
 		log.Printf("批落库失败，降级逐条：conv=%s n=%d err=%v", convID, len(validItems), err)
 		for _, item := range validItems {
-			cid := getHeaderFromConsumeMessage(item, "event_id")
-
-			var dto message.SendMessageDTO
-			if e := json.Unmarshal(item.Record.Value, &dto); e != nil {
-				log.Printf("毒消息跳过：clientMsgID=%s err=%v", cid, e)
-				item.Complete()
-				continue
-			}
-
-			mid, e := m.idGenerator.Generate()
-			if e != nil {
-				log.Printf("生成 ID 失败：clientMsgID=%s err=%v", cid, e)
-				item.Complete()
-				continue
-			}
-			msg := domainmessage.NewMessage(mid, convID, dto.SenderID, 0,
-				domainmessage.MessageType(dto.Type), dto.Content)
-			msg.ClientMsgID = &cid
-
-			e = m.txManager.WithinTransaction(ctx, func(tx any) error {
-				if e := m.inbox.WithTx(tx).CreateBatch(ctx, []inboxport.CreateRequest{{
-					EventType: eventport.KafkaEventMessageSend, EventID: cid,
-					RequestHash: hashOf[cid],
-				}}); e != nil {
-					return e
-				}
-				firstSeq, e := m.conversationRepository.WithTx(tx).ReserveSequenceRange(ctx, convID, 1, mid)
-				if e != nil {
-					return e
-				}
-				msg.Seq = firstSeq
-				if e := m.messageRepository.WithTx(tx).CreateNewMessages(ctx,
-					[]*domainmessage.Message{msg}); e != nil {
-					return e
-				}
-				return m.userConversationRepository.WithTx(tx).UpdateReadSeqBatch(ctx,
-					[]domainconversation.ReadSeqUpdate{{
-						UserID: dto.SenderID, ConversationID: convID, LastReadSeq: firstSeq,
-					}})
-			})
-
-			if e != nil {
-				log.Printf("逐条落库失败：clientMsgID=%s err=%v", cid, e)
-				// 后期可以换成投入到死信之后再提交
-				item.Complete()
-				continue
-			}
-
-			cacheBody, _ := json.Marshal(messagecache.DedupEntry{
-				SenderID:    dto.SenderID,
-				MessageID:   msg.MessageID,
-				RequestHash: hashOf[cid],
-				Status:      messagecache.StatusCompleted,
-				SendTime:    msg.SendTime,
-				Seq:         msg.Seq,
-			})
-			pushBody, _ := json.Marshal(transferPayload{
-				MessageID:   msg.MessageID,
-				ConvID:      convID,
-				SenderID:    dto.SenderID,
-				Seq:         msg.Seq,
-				Type:        dto.Type,
-				Content:     dto.Content,
-				SendTime:    msg.SendTime,
-				ClientMsgID: cid,
-			})
-			pmsgs := []eventport.PublishMessage{
-				{
-					Topic:        m.config.Kafka.Topics.MessageSendCache,
-					EventType:    eventport.KafkaEventMessageSend,
-					EventID:      cid,
-					PartitionKey: cid,
-					Payload:      cacheBody,
-				},
-				{
-					Topic:        m.config.Kafka.Topics.MessageSendPush,
-					EventType:    eventport.KafkaEventMessageSend,
-					EventID:      msg.MessageID,
-					PartitionKey: msg.MessageID,
-					Payload:      pushBody,
-				},
-			}
-			if err := m.producer.PublishBatch(ctx, pmsgs); err != nil {
-				log.Printf("批量投递失败：clientMsgID=%s err=%v", cid, err)
-			}
-			item.Complete()
+			m.persistItems(ctx, convID, []*kafka.MessageItem{item}, false)
 		}
 		return
 	}
@@ -462,15 +405,14 @@ func (m *MessageHandler) flushBatch(ctx context.Context, convID string, items []
 
 	publishStartedAt := time.Now()
 
-	// 按照 topic 分组
-	grouped := make(map[string][]eventport.PublishMessage)
+	emsgs := make([]eventport.PublishMessage, 0, len(pending))
 	for _, p := range pending {
 		body, err := json.Marshal(p.payload)
 		if err != nil {
 			log.Printf("序列化投递失败：topic=%s key=%s err=%v", p.topic, p.key, err)
 			continue
 		}
-		grouped[p.topic] = append(grouped[p.topic], eventport.PublishMessage{
+		emsgs = append(emsgs, eventport.PublishMessage{
 			Topic:        p.topic,
 			EventType:    eventport.KafkaEventMessageSend,
 			EventID:      p.key,
@@ -479,15 +421,8 @@ func (m *MessageHandler) flushBatch(ctx context.Context, convID string, items []
 		})
 	}
 
-	for topic, msgs := range grouped {
-		start := time.Now()
-		if err := m.producer.PublishBatch(ctx, msgs); err != nil {
-			log.Printf("批量投递失败：topic=%s n=%d err=%v", topic, len(msgs), err)
-		}
-		perMsg := time.Since(start).Seconds() / float64(len(msgs))
-		for range msgs {
-			metrics.KafkaPublishMessageDuration.WithLabelValues(topic).Observe(perMsg)
-		}
+	if err := m.producer.PublishBatch(ctx, emsgs); err != nil {
+		log.Printf("批量投递失败：n=%d err=%v", len(emsgs), err)
 	}
 
 	metrics.KafkaPublishBatchDuration.Observe(time.Since(publishStartedAt).Seconds())

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 )
@@ -46,6 +48,9 @@ func (a *FileApplication) verifyAndDetectCompletedObject(
 	_, _ = hasher.Write(header[:n])
 	written := int64(n)
 	rest, err := io.Copy(hasher, object)
+	if err != nil {
+		return "", err
+	}
 	written += rest
 	if written != expectedSize {
 		return "", ErrFileSizeMismatch
@@ -57,17 +62,50 @@ func (a *FileApplication) verifyAndDetectCompletedObject(
 	return strings.ToLower(http.DetectContentType(header[:n])), nil
 }
 
+// 仅对允许后缀兼容浏览器未知类型和 Office ZIP 容器，仍受配置白名单限制。
+var uploadTypes = map[string]string{
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".doc":  "application/msword", ".xls": "application/vnd.ms-excel", ".ppt": "application/vnd.ms-powerpoint",
+	".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv",
+	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif",
+	".mp4": "video/mp4", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".m4a": "audio/mp4",
+}
+
+func (a *FileApplication) uploadMIME(name, raw string) (string, error) {
+	typ, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "", ErrInvalidMIME
+	}
+	ext := strings.ToLower(path.Ext(name))
+	if typ == "application/octet-stream" || (typ == "application/zip" && (ext == ".docx" || ext == ".xlsx" || ext == ".pptx")) {
+		allowed, ok := uploadTypes[ext]
+		if !ok {
+			return "", ErrUnsupportedFileType
+		}
+		if err := a.validateContentType(allowed); err != nil {
+			return "", err
+		}
+		if typ == "application/zip" {
+			typ = allowed
+		}
+		return typ, nil
+	}
+	return typ, a.validateContentType(typ)
+}
+
 func (a *FileApplication) buildVerifiedFile(ctx context.Context, u *domainfile.Upload) (*domainfile.File, error) {
 	detected, err := a.verifyAndDetectCompletedObject(ctx, u.ObjectKey, u.ExpectedSize, u.FileHash)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := a.validateContentType(detected); err != nil {
+	detected, err = a.uploadMIME(u.FileName, detected)
+	if err != nil {
 		return nil, err
 	}
 
-	// TODO: 这两个是可以直接融合在一起得吧？
 	file := domainfile.NewFile(u.FileID, u.UploaderID, a.storage.Bucket(), u.ObjectKey, u.FileName, detected, u.ExpectedSize)
 	file.FileHash = u.FileHash
 	return file, nil
@@ -122,14 +160,17 @@ func (a *FileApplication) CompleteMultipartUpload(
 	}
 
 	if verifyErr != nil {
-		// 校验失败：清理对象，兜底交给 lifecycle（未合并分片）+ DeleteOutdatedData（已合并对象）
-		a.cleanupObject(ctx, record.ObjectKey)
+		a.discardFailedUpload(ctx, record)
 		return nil, verifyErr
 	}
 
 	file, err = a.persistCompletedFile(ctx, uploadID, file)
 	if err != nil {
-		a.cleanupObject(ctx, record.ObjectKey)
+		// 同一任务并发 Complete 可能命中主键冲突，不能删除已提交的对象。
+		if current, e := a.fileUploadRepository.FindFileUploadByID(ctx, uploadID); e == nil && current != nil && current.Status == uploadStatusCompleted {
+			return a.completeResultByFileID(ctx, current.FileID)
+		}
+		a.discardFailedUpload(ctx, record)
 		return nil, err
 	}
 
@@ -227,18 +268,17 @@ func (a *FileApplication) persistCompletedFile(ctx context.Context, uploadID str
 				return findErr
 			}
 
-			// TODO: 这里有一个空窗，就是文件的状态刚好就是 deleting
-			if existing == nil {
+			if existing == nil || existing.Status != domainfile.FileStatusUploaded {
 				return saveErr
 			}
-
-			if existing.Status == domainfile.FileStatusDeleting {
-				break
+			ok, err := fileRepo.LockUploaded(ctx, existing.FileID)
+			if err != nil {
+				return err
 			}
-
-			// TODO: 这里应该是可以直接返回了
+			if !ok {
+				return saveErr
+			}
 			file = existing
-			return nil
 		default:
 			return saveErr
 		}
@@ -264,6 +304,20 @@ func (a *FileApplication) completeResultByFileID(ctx context.Context, fileID str
 		return nil, ErrFileNotFound
 	}
 	return toFileDTO(file), nil
+}
+
+// 合并后原分片任务已消失。只有成功取消 uploading 的请求才可清理对象。
+func (a *FileApplication) discardFailedUpload(ctx context.Context, u *domainfile.Upload) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	ok, err := a.fileUploadRepository.CancelUpload(cleanup, u.UploadID, u.UploaderID, time.Now().UnixMilli())
+	if err != nil {
+		log.Printf("清理失败上传任务 uploadId=%s err=%v", u.UploadID, err)
+		return
+	}
+	if ok {
+		a.cleanupObject(cleanup, u.ObjectKey)
+	}
 }
 
 func (a *FileApplication) cleanupObject(ctx context.Context, objectKey string) {

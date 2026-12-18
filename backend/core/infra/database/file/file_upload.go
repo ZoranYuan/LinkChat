@@ -22,6 +22,28 @@ func (r *FileUploadRepository) WithTx(tx any) domainfile.FileUploadRepository {
 }
 
 func (r *FileUploadRepository) CreateFileUpload(ctx context.Context, upload domainfile.Upload) error {
+	return r.db.WithContext(ctx).Create(uploadModel(upload)).Error
+}
+
+// 每次重置轮换 upload_id，旧任务的完成或取消请求无法操作新任务。
+func (r *FileUploadRepository) ReplaceUpload(ctx context.Context, old, next domainfile.Upload) (bool, error) {
+	result := r.db.WithContext(ctx).Model(&FileUploadModel{}).
+		Where("upload_id = ? AND status = ? AND expires_at = ? AND file_hash = ? AND uploader_id = ?", old.UploadID, old.Status, old.ExpiresAt, next.FileHash, next.UploaderID).
+		Select("*").Updates(uploadModel(next))
+	return result.RowsAffected == 1, result.Error
+}
+
+func (r *FileUploadRepository) CancelUpload(ctx context.Context, uploadID, uploaderID string, now int64) (bool, error) {
+	result := r.db.WithContext(ctx).Model(&FileUploadModel{}).Where("upload_id = ? AND uploader_id = ? AND status = ?", uploadID, uploaderID, "uploading").
+		Updates(map[string]any{"status": "canceled", "updated_at": now})
+	return result.RowsAffected == 1, result.Error
+}
+
+func uploadModel(upload domainfile.Upload) *FileUploadModel {
+	var completed *int64
+	if upload.Status == "completed" {
+		completed = &upload.UpdatedAt
+	}
 	var storageUploadID *string
 	if upload.StorageUploadID != "" {
 		storageUploadID = &upload.StorageUploadID
@@ -34,7 +56,8 @@ func (r *FileUploadRepository) CreateFileUpload(ctx context.Context, upload doma
 	if upload.TotalChunks > 0 {
 		totalChunks = &upload.TotalChunks
 	}
-	return r.db.WithContext(ctx).Create(&FileUploadModel{
+	return &FileUploadModel{
+		CompletedAt:     completed,
 		UploadID:        upload.UploadID,
 		FileID:          upload.FileID,
 		UploaderID:      upload.UploaderID,
@@ -51,7 +74,7 @@ func (r *FileUploadRepository) CreateFileUpload(ctx context.Context, upload doma
 		ExpiresAt:       upload.ExpiresAt,
 		CreatedAt:       upload.CreatedAt,
 		UpdatedAt:       upload.UpdatedAt,
-	}).Error
+	}
 }
 
 func (r *FileUploadRepository) FindFileUploadByID(ctx context.Context, uploadID string) (*domainfile.Upload, error) {
@@ -66,11 +89,10 @@ func (r *FileUploadRepository) FindFileUploadByID(ctx context.Context, uploadID 
 	return &record, nil
 }
 
-func (r *FileUploadRepository) FindActiveFileUploadByUploaderAndHash(ctx context.Context, uploaderID, fileHash string, now int64) (*domainfile.Upload, error) {
+func (r *FileUploadRepository) FindFileUploadByUploaderAndHash(ctx context.Context, uploaderID, fileHash string) (*domainfile.Upload, error) {
 	var row FileUploadModel
 	err := r.db.WithContext(ctx).
-		Where("uploader_id = ? AND file_hash = ? AND status = ? AND expires_at > ?", uploaderID, fileHash, "uploading", now).
-		Order("created_at DESC").
+		Where("uploader_id = ? AND file_hash = ?", uploaderID, fileHash).
 		First(&row).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

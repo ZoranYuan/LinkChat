@@ -10,6 +10,7 @@ import (
 	domainmessage "IM_backend/core/domain/message"
 	"context"
 	"errors"
+	"log"
 	"mime"
 	"sort"
 	"strings"
@@ -168,25 +169,63 @@ func (a *FileApplication) InitiateMultipartUpload(ctx context.Context, dto Initi
 		return nil, ErrFileTooLarge
 	}
 
-	if err := a.validateContentType(dto.ContentType); err != nil {
+	name := firstNonEmpty(dto.FileName, dto.Name)
+	if _, err := a.uploadMIME(name, dto.ContentType); err != nil {
 		return nil, ErrInvalidMIME
 	}
+	dto.FileHash = strings.ToLower(strings.TrimSpace(dto.FileHash))
+	if dto.FileHash == "" {
+		return nil, ErrInvalidPart
+	}
+	// 唯一键冲突或 CAS 失败时重新判定整个状态，避免递归和无界重试。
+	for attempt := 0; attempt < 4; attempt++ {
+		result, err := a.initiateOnce(ctx, dto)
+		if !errors.Is(err, ErrUploadBusy) && !isDuplicateKey(err) {
+			return result, err
+		}
+	}
+	return nil, ErrUploadBusy
+}
 
-	fileHash := strings.ToLower(strings.TrimSpace(dto.FileHash))
-
-	// 直接查询数据库，使用数据库唯一性索引去重
+func (a *FileApplication) initiateOnce(ctx context.Context, dto InitiateMultipartUploadReqDTO) (*InitiateMultipartUploadResDTO, error) {
+	fileHash := dto.FileHash
 	file, err := a.fileRepository.FindFileByHash(ctx, fileHash)
 	if err != nil {
 		return nil, err
 	}
-	if file != nil {
-		return &InitiateMultipartUploadResDTO{
-			Status: uploadStatusCompleted,
-			FileID: file.FileID,
-			Name:   dto.Name,
-		}, nil
+	old, err := a.fileUploadRepository.FindFileUploadByUploaderAndHash(ctx, dto.UploaderID, fileHash)
+	if err != nil {
+		return nil, err
 	}
-
+	if file == nil && old != nil && old.Status == uploadStatusCompleted {
+		file, err = a.fileRepository.FindFileByID(ctx, old.FileID)
+		if err != nil {
+			return nil, err
+		}
+		if file != nil && file.FileHash != fileHash {
+			file = nil
+		}
+	}
+	if file != nil && file.Status == domainfile.FileStatusUploaded {
+		if file.Size != dto.Size {
+			return nil, ErrFileSizeMismatch
+		}
+		return a.claimInstant(ctx, dto, old, file)
+	}
+	if old != nil {
+		switch old.Status {
+		case uploadStatusUploading:
+			if old.ExpiresAt > time.Now().UnixMilli() {
+				if old.ExpectedSize != dto.Size {
+					return nil, ErrFileSizeMismatch
+				}
+				return a.resumeExistingUpload(ctx, old)
+			}
+		case "canceled", uploadStatusCompleted:
+		default:
+			return nil, ErrInvalidUpload
+		}
+	}
 	spec, err := a.PartSize(ctx, dto.Size)
 	if err != nil {
 		return nil, err
@@ -220,8 +259,7 @@ func (a *FileApplication) InitiateMultipartUpload(ctx context.Context, dto Initi
 	expiresAt := now.Add(time.Duration(a.config.Storage.MinIO.MultipartTTL) * time.Second).UnixMilli()
 
 	record := domainfile.Upload{
-		UploadID: uploadID,
-		// TODO: 可以暂时不分配 fileID
+		UploadID:        uploadID,
 		FileID:          fileID,
 		UploaderID:      dto.UploaderID,
 		UploadMode:      multipartUploadMode,
@@ -239,14 +277,11 @@ func (a *FileApplication) InitiateMultipartUpload(ctx context.Context, dto Initi
 		UpdatedAt:       now.UnixMilli(),
 	}
 
-	if err := a.fileUploadRepository.CreateFileUpload(ctx, record); err != nil {
-		_ = a.storage.AbortMultipartUpload(ctx, objectKey, storageUploadID)
-		if isDuplicateKey(err) {
-			// 唯一键冲突 = 并发已有会话，查回复用
-			return a.resumeExistingUpload(ctx, dto.UploaderID, fileHash)
-		}
+	if err := saveUpload(ctx, a.fileUploadRepository, old, record); err != nil {
+		a.abortObsolete(ctx, &record)
 		return nil, err
 	}
+	a.abortObsolete(ctx, old)
 
 	// 首次上传，UploadedParts 为空
 	return &InitiateMultipartUploadResDTO{
@@ -259,12 +294,92 @@ func (a *FileApplication) InitiateMultipartUpload(ctx context.Context, dto Initi
 	}, nil
 }
 
-// 并发冲突或续传时，从 uploads 表查回会话
-func (a *FileApplication) resumeExistingUpload(ctx context.Context, uploaderID, fileHash string) (*InitiateMultipartUploadResDTO, error) {
-	record, err := a.fileUploadRepository.FindActiveFileUploadByUploaderAndHash(ctx, uploaderID, fileHash, time.Now().UnixMilli())
+func saveUpload(ctx context.Context, repo domainfile.FileUploadRepository, old *domainfile.Upload, next domainfile.Upload) error {
+	if old == nil {
+		return repo.CreateFileUpload(ctx, next)
+	}
+	ok, err := repo.ReplaceUpload(ctx, *old, next)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrUploadBusy
+	}
+	return nil
+}
+
+func (a *FileApplication) claimInstant(ctx context.Context, dto InitiateMultipartUploadReqDTO, old *domainfile.Upload, file *domainfile.File) (*InitiateMultipartUploadResDTO, error) {
+	id, err := a.idGenerator.Generate()
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now().UnixMilli()
+	// object_key 有唯一约束，秒传持有记录不占用实际对象路径。
+	next := domainfile.Upload{UploadID: id, FileID: file.FileID, UploaderID: dto.UploaderID, FileHash: dto.FileHash,
+		UploadMode: "instant", Status: uploadStatusCompleted, ObjectKey: "instant/" + id, FileName: firstNonEmpty(dto.FileName, dto.Name),
+		ContentType: file.ContentType, ExpectedSize: file.Size, CreatedAt: now, UpdatedAt: now}
+	err = a.txManager.WithinTransaction(ctx, func(tx any) error {
+		ok, err := a.fileRepository.WithTx(tx).LockUploaded(ctx, file.FileID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrUploadBusy
+		}
+		if old != nil && old.Status == uploadStatusCompleted && old.FileID == file.FileID && old.UploadMode == "instant" {
+			return nil
+		}
+		return saveUpload(ctx, a.fileUploadRepository.WithTx(tx), old, next)
+	})
+	if err != nil {
+		return nil, err
+	}
+	a.abortObsolete(ctx, old)
+	return &InitiateMultipartUploadResDTO{Status: uploadStatusCompleted, FileID: file.FileID, Name: dto.Name}, nil
+}
+
+func (a *FileApplication) abortObsolete(ctx context.Context, u *domainfile.Upload) {
+	if u == nil || u.StorageUploadID == "" || u.Status == uploadStatusCompleted {
+		return
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := a.storage.AbortMultipartUpload(cleanup, u.ObjectKey, u.StorageUploadID); err != nil {
+		log.Printf("清理旧分片任务失败 uploadId=%s err=%v", u.UploadID, err)
+	}
+}
+
+func (a *FileApplication) AbortMultipartUpload(ctx context.Context, id, user string) error {
+	u, err := a.fileUploadRepository.FindFileUploadByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if u == nil || u.UploadMode != multipartUploadMode {
+		return ErrInvalidUpload
+	}
+	if user == "" || u.UploaderID != user {
+		return ErrUploadUnauthorized
+	}
+	if u.Status == "canceled" {
+		return nil
+	}
+	if u.Status != uploadStatusUploading {
+		return ErrInvalidUpload
+	}
+	if err := a.storage.AbortMultipartUpload(ctx, u.ObjectKey, u.StorageUploadID); err != nil {
+		return err
+	}
+	ok, err := a.fileUploadRepository.CancelUpload(ctx, id, user, time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalidUpload
+	}
+	return nil
+}
+
+func (a *FileApplication) resumeExistingUpload(ctx context.Context, record *domainfile.Upload) (*InitiateMultipartUploadResDTO, error) {
 	if record == nil || record.UploadMode != multipartUploadMode || record.StorageUploadID == "" {
 		return nil, ErrUploadBusy
 	}
@@ -285,7 +400,7 @@ func (a *FileApplication) resumeExistingUpload(ctx context.Context, uploaderID, 
 }
 
 // 为指定分片签发 PUT URL，URL 过期可按需重签
-func (a *FileApplication) AuthSign(ctx context.Context, uploadID, uploaderID string, partNumbers []int) ([]AuthSignPartDTO, error) {
+func (a *FileApplication) AuthSign(ctx context.Context, uploadID, uploaderID string, partNumbers []int, force bool) ([]AuthSignPartDTO, error) {
 	record, err := a.loadActiveUpload(ctx, uploadID, uploaderID)
 	if err != nil {
 		return nil, err
@@ -296,11 +411,13 @@ func (a *FileApplication) AuthSign(ctx context.Context, uploadID, uploaderID str
 	}
 
 	// 获取已经上传过的分片
-	uploaded, err := a.uploadedPartNumbers(ctx, record.ObjectKey, record.StorageUploadID)
-	if err != nil {
-		return nil, err
+	var uploaded []int
+	if !force {
+		uploaded, err = a.uploadedPartNumbers(ctx, record.ObjectKey, record.StorageUploadID)
+		if err != nil {
+			return nil, err
+		}
 	}
-
 	uploadedSet := make(map[int]struct{}, len(uploaded))
 	for _, p := range uploaded {
 		uploadedSet[p] = struct{}{}

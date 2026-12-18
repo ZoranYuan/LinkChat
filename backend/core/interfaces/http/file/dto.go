@@ -41,6 +41,7 @@ type CompleteMultipartRequest struct {
 }
 
 type AuthSignRequest struct {
+	Force       bool  `json:"force"`
 	PartNumbers []int `json:"partNumbers" binding:"required"`
 }
 

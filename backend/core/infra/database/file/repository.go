@@ -7,6 +7,7 @@ import (
 
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	domainfile "IM_backend/core/domain/file"
 )
@@ -21,6 +22,12 @@ func NewFileRepository(db *gorm.DB) domainfile.FileRepository {
 
 func (r *FileRepository) WithTx(tx any) domainfile.FileRepository {
 	return &FileRepository{db: tx.(*gorm.DB)}
+}
+
+func (r *FileRepository) LockUploaded(ctx context.Context, fileIDs ...string) (bool, error) {
+	var rows []FileModel
+	result := r.db.WithContext(ctx).Clauses(clause.Locking{Strength: "SHARE"}).Select("file_id").Where("file_id IN ? AND status=?", fileIDs, domainfile.FileStatusUploaded).Order("file_id").Find(&rows)
+	return len(rows) == len(fileIDs), result.Error
 }
 
 func (r *FileRepository) CreateFile(ctx context.Context, file *domainfile.File) error {
@@ -99,6 +106,14 @@ func (r *FileRepository) MarkFileAsDeletingIfEligible(ctx context.Context, fileI
 }
 
 func (r *FileRepository) DeleteFileIfMarkedDeleting(ctx context.Context, fileID string) (bool, error) {
-	result := r.db.WithContext(ctx).Where("file_id = ? AND status = ?", fileID, domainfile.FileStatusDeleting).Delete(&FileModel{})
-	return result.RowsAffected == 1, result.Error
+	deleted := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Where("file_id = ? AND status = ?", fileID, domainfile.FileStatusDeleting).Delete(&FileModel{})
+		if result.Error != nil || result.RowsAffected != 1 {
+			return result.Error
+		}
+		deleted = true
+		return tx.Where("file_id = ?", fileID).Delete(&FileUploadModel{}).Error
+	})
+	return deleted && err == nil, err
 }

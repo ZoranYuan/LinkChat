@@ -226,8 +226,11 @@ export const initFileUpload = (payload) => http.post("/files/uploads/initiate-mu
 export const completeFileUpload = (uploadId, parts = []) =>
   http.post(`/files/uploads/${uploadId}/complete-multipart`, { parts });
 
-export const presignMultipartParts = (uploadId, partNumbers) =>
-  http.post(`/files/uploads/${uploadId}/parts/auth-sign`, { partNumbers });
+export const abortFileUpload = (uploadId) =>
+  http.post(`/files/uploads/${uploadId}/abort`);
+
+export const presignMultipartParts = (uploadId, partNumbers, force = false) =>
+  http.post(`/files/uploads/${uploadId}/parts/auth-sign`, { partNumbers, force });
 
 export const uploadMultipartPartToStorage = (url, chunk, signal) =>
   axios.put(url, chunk, {

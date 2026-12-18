@@ -19,12 +19,12 @@ func (FileModel) TableName() string { return "files" }
 
 type FileUploadModel struct {
 	UploadID        string  `gorm:"type:bigint;primaryKey" json:"uploadId"`
-	FileID          string  `gorm:"type:bigint;not null" json:"fileId"`
-	UploaderID      string  `gorm:"type:bigint;not null;index:idx_file_upload_hash_status_created,priority:1" json:"uploaderId"`
+	FileID          string  `gorm:"type:bigint;not null;index:idx_file_upload_file" json:"fileId"`
+	UploaderID      string  `gorm:"type:bigint;not null;uniqueIndex:uk_file_upload_hash_uploader,priority:2" json:"uploaderId"`
 	UploadMode      string  `gorm:"size:16;not null" json:"uploadMode"`
 	StorageUploadID *string `gorm:"size:128" json:"storageUploadId,omitempty"`
 
-	FileHash     string `gorm:"size:128;index:idx_file_upload_hash_status_created,priority:2" json:"fileHash,omitempty"`
+	FileHash     string `gorm:"size:128;uniqueIndex:uk_file_upload_hash_uploader,priority:1" json:"fileHash,omitempty"`
 	ObjectKey    string `gorm:"size:255;not null;uniqueIndex:uk_file_upload_object" json:"objectKey"`
 	FileName     string `gorm:"size:255;not null" json:"fileName"`
 	ContentType  string `gorm:"size:128" json:"contentType,omitempty"`
@@ -33,9 +33,9 @@ type FileUploadModel struct {
 	ChunkSize   *int64 `json:"chunkSize,omitempty"`
 	TotalChunks *int   `json:"totalChunks,omitempty"`
 
-	Status      string `gorm:"size:16;not null;index:idx_file_upload_status_expire,priority:1;index:idx_file_upload_hash_status_created,priority:3" json:"status"`
+	Status      string `gorm:"size:16;not null;index:idx_file_upload_status_expire,priority:1" json:"status"`
 	ExpiresAt   int64  `gorm:"not null;index:idx_file_upload_status_expire,priority:2" json:"expiresAt"`
-	CreatedAt   int64  `gorm:"not null;index:idx_file_upload_hash_status_created,priority:4" json:"createdAt"`
+	CreatedAt   int64  `gorm:"not null" json:"createdAt"`
 	UpdatedAt   int64  `gorm:"not null" json:"updatedAt"`
 	CompletedAt *int64 `json:"completedAt,omitempty"`
 }

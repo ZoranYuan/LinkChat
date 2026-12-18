@@ -1,16 +1,22 @@
 package migration
 
 import (
+	_ "embed"
+	"strings"
+
 	"gorm.io/gorm"
 
 	infraconversation "IM_backend/core/infra/database/conversation"
 	infrafile "IM_backend/core/infra/database/file"
 	infrafriend "IM_backend/core/infra/database/friend"
+	infragroup "IM_backend/core/infra/database/group"
 	infrainbox "IM_backend/core/infra/database/inbox"
 	inframessage "IM_backend/core/infra/database/message"
-	infragroup "IM_backend/core/infra/database/group"
 	infrauser "IM_backend/core/infra/database/user"
 )
+
+//go:embed 20261217_file_uploads.sql
+var fileUploadMigration string
 
 // Migrate 按当前模型创建或更新表结构。
 func Migrate(db *gorm.DB) error {
@@ -38,6 +44,14 @@ func Migrate(db *gorm.DB) error {
 		}
 	}
 
+	uploads := &infrafile.FileUploadModel{}
+	if db.Migrator().HasTable(uploads) && !db.Migrator().HasIndex(uploads, "uk_file_upload_hash_uploader") {
+		// 复用迁移脚本的去重语句，索引由 AutoMigrate 根据模型创建。
+		dedup, _, _ := strings.Cut(fileUploadMigration, ";")
+		if err := db.Exec(dedup).Error; err != nil {
+			return err
+		}
+	}
 	if err := db.AutoMigrate(
 		&infrauser.UserModel{},
 		&infrainbox.InboxModel{},
@@ -53,6 +67,15 @@ func Migrate(db *gorm.DB) error {
 		&infrafile.FileModel{},
 		&infrafile.FileUploadModel{},
 	); err != nil {
+		return err
+	}
+	if db.Migrator().HasIndex(uploads, "idx_file_upload_hash_status_created") {
+		if err := db.Migrator().DropIndex(uploads, "idx_file_upload_hash_status_created"); err != nil {
+			return err
+		}
+	}
+
+	if err := PruneCoreIndexes(db); err != nil {
 		return err
 	}
 	if err := backfillInbox(db); err != nil {

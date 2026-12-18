@@ -1,5 +1,6 @@
 import { ref } from "vue";
 import {
+  abortFileUpload,
   completeFileUpload,
   getPartSize,
   initFileUpload,
@@ -26,6 +27,13 @@ export function useFileUpload(options = {}) {
   const canceled = ref(false);
   // 分片规格由服务端下发（OpenIM PartSize），不再用本地常量切片
   let partSize = 0;
+  let activeUploadId = null;
+  const abortRemote = () => {
+    if (!activeUploadId) return;
+    const id = activeUploadId;
+    activeUploadId = null;
+    abortFileUpload(id).catch((error) => console.warn("取消服务端分片任务失败", error));
+  };
   // 收集所有的上传任务，当取消时，取消上传中的任务
   const activeRequests = new Set();
   let releasePause = null;
@@ -73,6 +81,7 @@ export function useFileUpload(options = {}) {
     completedParts,
     completedEtags,
     totalChunks,
+    force,
   ) => {
     const start = (partNumber - 1) * partSize;
     const chunk = file.slice(start, Math.min(file.size, start + partSize));
@@ -106,7 +115,7 @@ export function useFileUpload(options = {}) {
 
         if (attempt === MAX_RETRIES) throw uploadError;
         try {
-          const refreshed = await presignMultipartParts(currentUploadId, [partNumber]);
+          const refreshed = await presignMultipartParts(currentUploadId, [partNumber], force);
           if (refreshed[0]) partURLs.set(partNumber, refreshed[0].url);
         } catch {
           // 保留原上传错误，下一次循环仍会按重试策略处理。
@@ -116,12 +125,13 @@ export function useFileUpload(options = {}) {
     }
   };
 
-  const presignParts = async (currentUploadId, partNumbers) => {
+  const presignParts = async (currentUploadId, partNumbers, force) => {
     const partURLs = new Map();
     for (let offset = 0; offset < partNumbers.length; offset += 100) {
       const batch = await presignMultipartParts(
         currentUploadId,
         partNumbers.slice(offset, offset + 100),
+        force,
       );
       batch.forEach((part) => partURLs.set(part.partNumber, part.url));
     }
@@ -135,13 +145,14 @@ export function useFileUpload(options = {}) {
     completedParts,
     completedEtags,
     totalChunks,
+    force = false,
   ) => {
     if (!partNumbers.length) return;
     for (const partNumber of partNumbers) {
       completedParts.delete(partNumber);
     }
     updateMultipartProgress(completedParts, totalChunks);
-    const partURLs = await presignParts(currentUploadId, partNumbers);
+    const partURLs = await presignParts(currentUploadId, partNumbers, force);
     let cursor = 0;
     const worker = async () => {
       while (cursor < partNumbers.length) {
@@ -159,6 +170,7 @@ export function useFileUpload(options = {}) {
           completedParts,
           completedEtags,
           totalChunks,
+          force,
         );
       }
     };
@@ -190,6 +202,7 @@ export function useFileUpload(options = {}) {
           completedParts,
           completedEtags,
           totalChunks,
+          Boolean(completeError.data?.invalidParts?.length),
         );
       }
     }
@@ -223,6 +236,7 @@ export function useFileUpload(options = {}) {
       // 标准流程：先向服务端问分片规格（partSize/totalChunks），本地不再自算
       status.value = UploadStatus.INITIALIZING;
       const spec = await getPartSize(file.size);
+      if (canceled.value) throw new Error("上传已取消");
       partSize = spec.partSize;
       const userId = currentUserId();
       const objectName = `${userId}/${createObjectName(file.name)}`;
@@ -234,7 +248,11 @@ export function useFileUpload(options = {}) {
         fileHash,
         partSize,
       });
-      if (canceled.value) throw new Error("上传已取消");
+      activeUploadId = initialized.uploadId || null;
+      if (canceled.value) {
+        abortRemote();
+        throw new Error("上传已取消");
+      }
 
       if (initialized.status === UploadStatus.COMPLETED) {
         if (!initialized.fileId) throw new Error("秒传响应缺少文件标识。");
@@ -245,6 +263,7 @@ export function useFileUpload(options = {}) {
 
       // 新版统一走分片直传，没有直传分支
       const result = await uploadMultipart(file, initialized);
+      activeUploadId = null;
       if (canceled.value) throw new Error("上传已取消");
       status.value = UploadStatus.COMPLETED;
       progress.value = 100;
@@ -276,6 +295,7 @@ export function useFileUpload(options = {}) {
 
   const cancel = () => {
     canceled.value = true;
+    abortRemote();
     paused.value = false;
     releasePause?.();
     releasePause = null;

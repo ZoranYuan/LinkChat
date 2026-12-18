@@ -94,7 +94,7 @@ func (h *Handler) CompleteMultipartUpload(c *gin.Context) {
 
 func (h *Handler) writeUploadInitError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, fileapp.ErrInvalidUpload), errors.Is(err, fileapp.ErrInvalidPart),
+	case errors.Is(err, fileapp.ErrFileSizeMismatch), errors.Is(err, fileapp.ErrInvalidUpload), errors.Is(err, fileapp.ErrInvalidPart),
 		errors.Is(err, fileapp.ErrInvalidMIME), errors.Is(err, fileapp.ErrInvalidObjectName):
 		c.JSON(http.StatusBadRequest, response.Error(http.StatusBadRequest, err.Error()))
 	case errors.Is(err, fileapp.ErrFileTooLarge), errors.Is(err, fileapp.ErrTooManyParts):
@@ -131,6 +131,26 @@ func (h *Handler) writeUploadCompleteError(c *gin.Context, err error) {
 	}
 }
 
+func (h *Handler) Abort(c *gin.Context) {
+	user := c.GetString("userId")
+	if user == "" {
+		c.JSON(http.StatusUnauthorized, response.Error(http.StatusUnauthorized, "登录过期"))
+		return
+	}
+	err := h.app.AbortMultipartUpload(c.Request.Context(), c.Param("uploadId"), user)
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, response.Success(nil))
+	case errors.Is(err, fileapp.ErrUploadUnauthorized):
+		c.JSON(http.StatusForbidden, response.Error(http.StatusForbidden, err.Error()))
+	case errors.Is(err, fileapp.ErrInvalidUpload):
+		c.JSON(http.StatusConflict, response.Error(http.StatusConflict, err.Error()))
+	default:
+		log.Printf("取消分片上传失败 err=%v", err)
+		c.JSON(http.StatusInternalServerError, response.Error(http.StatusInternalServerError, "取消上传失败"))
+	}
+}
+
 func (h *Handler) AuthSign(c *gin.Context) {
 	userID := c.GetString("userId")
 	if userID == "" {
@@ -147,7 +167,7 @@ func (h *Handler) AuthSign(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, response.Error(http.StatusBadRequest, "分片参数错误"))
 		return
 	}
-	dtos, err := h.app.AuthSign(c.Request.Context(), uploadID, userID, req.PartNumbers)
+	dtos, err := h.app.AuthSign(c.Request.Context(), uploadID, userID, req.PartNumbers, req.Force)
 	if err != nil {
 		if errors.Is(err, fileapp.ErrUploadUnauthorized) {
 			c.JSON(http.StatusForbidden, response.Error(http.StatusForbidden, "无权操作该上传任务"))

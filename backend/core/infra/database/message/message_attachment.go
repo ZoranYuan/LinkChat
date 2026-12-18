@@ -46,6 +46,17 @@ func toMessageAttachmentDomain(m *MessageAttachmentModel) *domainmessage.Message
 	}
 }
 
+func (m *MessageAttachmentRepository) CanReference(ctx context.Context, userID, fileID string) (bool, error) {
+	var allowed bool
+	err := m.db.WithContext(ctx).Raw(`SELECT EXISTS (
+		SELECT 1 FROM files f
+		JOIN file_uploads u ON u.file_id = f.file_id
+		WHERE f.file_id = ? AND f.status = ?
+		  AND u.uploader_id = ? AND u.status = 'completed'
+	)`, fileID, domainfile.FileStatusUploaded, userID).Scan(&allowed).Error
+	return allowed, err
+}
+
 func (m *MessageAttachmentRepository) CreateBatch(ctx context.Context, items []*domainmessage.MessageAttachment) error {
 	if len(items) == 0 {
 		return nil

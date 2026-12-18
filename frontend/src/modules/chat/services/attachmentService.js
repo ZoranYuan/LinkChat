@@ -18,9 +18,9 @@ export const createAttachmentResolver = (getAccessURLs) => {
       pendingIds.push(attachmentId);
     }
 
-    if (pendingIds.length) {
+    for (let offset = 0; offset < pendingIds.length; offset += 100) {
       try {
-        const result = await getAccessURLs(pendingIds);
+        const result = await getAccessURLs(pendingIds.slice(offset, offset + 100));
         for (const card of result?.attachments || []) {
           cache.set(card.attachmentId, card);
         }

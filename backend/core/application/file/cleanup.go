@@ -78,7 +78,10 @@ func (w *DeleteOutdatedData) cleanupFile(ctx context.Context, file *domainfile.F
 		}
 	}
 
-	// 这里需要先删除minio中文件、再删除缓存，最后删除记录，避免出现记录删除成功，缓存/minio 文件删除失败，导致记录无法再被执行的问题
+	if file.Status != domainfile.FileStatusUploaded && file.Status != domainfile.FileStatusDeleting {
+		return
+	}
+	// 对象删除成功后，仓储在同一事务内清除文件及持有记录。
 	cleanupCtx, cancel := context.WithTimeout(ctx, w.operationTimeout)
 
 	// S3 DELETE 语义是幂等的，这里无需加锁，重复的 deleting ，但是结果幂等
