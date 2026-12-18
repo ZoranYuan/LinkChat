@@ -8,7 +8,7 @@ type FriendModel struct {
 	UserID       string `json:"userId" gorm:"type:bigint;not null;primaryKey;comment:用户ID"`
 	FriendUserID string `json:"friendUserId" gorm:"type:bigint;not null;primaryKey;comment:好友ID"`
 	Remarks      string `json:"remarks" gorm:"size:64;comment:好友备注"`
-	Status       int    `json:"status" gorm:"tinyInt;comment:好友状态(0-好友，1-拉黑对方，2-被对方拉黑，3-删除, 4-待同意，5-已申请)"`
+	Status       int    `json:"status" gorm:"comment:好友状态(0-好友，1-拉黑对方，2-被对方拉黑（二期预留），4-待同意，5-已申请)，解除好友关系时物理删除"`
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 }
