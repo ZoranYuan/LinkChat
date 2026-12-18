@@ -47,6 +47,10 @@ func GroupMembers(groupID string) string {
 	return Build("group", groupID, "members")
 }
 
+func GroupMember(groupID, userID string) string {
+	return Build("group", groupID, "member", userID)
+}
+
 func MessageDedup(senderID, clientMsgID string) string {
 	return Build("msg", "dedup", senderID, clientMsgID)
 }

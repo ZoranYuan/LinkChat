@@ -8,6 +8,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	domainmessage "IM_backend/core/domain/message"
+	"IM_backend/core/infra/cache/shared"
 )
 
 const (
@@ -138,7 +139,7 @@ func (c *MessageCache) UpdateDedupEntries(ctx context.Context, entries map[strin
 	pipe := c.client.Pipeline()
 	now := time.Now().UnixMilli()
 	for key, entry := range entries {
-		pipe.Eval(ctx, updateDedupScript, []string{key}, entry.MessageID, entry.RequestHash, entry.Status, now, entry.Seq, entry.AttachmentID, entry.Error, ttl.Milliseconds())
+		pipe.Eval(ctx, updateDedupScript, []string{key}, entry.MessageID, entry.RequestHash, entry.Status, now, entry.Seq, entry.AttachmentID, entry.Error, shared.Jitter(ttl).Milliseconds())
 	}
 	_, err := pipe.Exec(ctx)
 	return err
