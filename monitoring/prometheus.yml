@@ -15,5 +15,5 @@ scrape_configs:
   - job_name: linkchat-backend
     metrics_path: /metrics
     static_configs:
-      # 本轮后端直接运行在开发容器中；使用 Compose backend 服务时改为 backend:8081。
-      - targets: ["linux:8081"]
+      # 本轮后端直接运行在开发容器中；使用 Compose backend 服务时改为 backend:8001。
+      - targets: ["linux:8001"]

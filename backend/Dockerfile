@@ -25,6 +25,6 @@ COPY --from=builder /src/backend/configs /app/configs
 
 ENV CONFIG_PATH=/app/configs/config.yaml
 
-EXPOSE 8081 50052
+EXPOSE 8001 50051
 
 ENTRYPOINT ["/app/im-backend"]

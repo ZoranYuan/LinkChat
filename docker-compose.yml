@@ -1,6 +1,35 @@
 name: "backend"
 
 services:
+  milvus:
+    image: milvusdb/milvus:v3.0.5
+    container_name: backend-milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    environment:
+      TZ: Asia/Shanghai
+      DEPLOY_MODE: STANDALONE
+      ETCD_USE_EMBED: "true"
+      ETCD_CONFIG_PATH: /milvus/configs/embedded-etcd.yaml
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      COMMON_STORAGETYPE: local
+    configs:
+      - source: milvus-etcd
+        target: /milvus/configs/embedded-etcd.yaml
+    volumes:
+      - milvus-data:/var/lib/milvus
+    expose:
+      - "19530"
+      - "9091"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9091/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+    networks:
+      - common-bridge
+
   mysql:
     image: mysql:8.0
     container_name: mysql
@@ -132,9 +161,9 @@ services:
     environment:
       CONFIG_PATH: /app/configs/config.yaml
     ports:
-      - "8081:8081"
+      - "8001:8001"
     expose:
-      - "50052"
+      - "50051"
     networks:
       - common-bridge
 
@@ -151,7 +180,16 @@ services:
     networks:
       - common-bridge
 
+configs:
+  milvus-etcd:
+    content: |
+      heartbeat-interval: 2
+      election-timeout: 20
+      listen-client-urls: http://127.0.0.1:2379
+      advertise-client-urls: http://127.0.0.1:2379
+
 volumes:
+  milvus-data:
   mysql-data:
   minio-data:
   prometheus_data:

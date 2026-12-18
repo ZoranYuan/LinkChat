@@ -2,7 +2,7 @@ app:
   env: "development"
   machineId: 1
 server:
-  port: ":8081"
+  port: ":8001"
   read_timeout_seconds: 30
   idle_timeout_seconds: 120
   shutdown_timeout_seconds: 10
@@ -36,7 +36,7 @@ jwt:
 security:
   bcrypt_cost: 10
   rate_limit_prefix: "rate:limit"
-  allowed_origins: "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8081,http://127.0.0.1:8081"
+  allowed_origins: "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8001,http://127.0.0.1:8001"
 
 ws:
   write_wait_seconds: 10
@@ -69,13 +69,13 @@ message:
   large_group_notice_shard_count: 16
   max_identifier_length: 128
   attachment_ttl_seconds: 1209600
-  group_activity_window_seconds: 30
-  group_activity_bucket_seconds: 5
-  group_activity_key_ttl_seconds: 60
-  # 阈值为约 30 秒窗口内消息数 × 在线连接数；1 万连接在线时，超过 100/300 条消息分别预热缓存和切换拉模式。
-  group_activity_warn_fanout_work: 300000
-  group_activity_active_fanout_work: 1200000
-  group_member_state_ttl_seconds: 3600
+  group_activity_window_seconds: 10
+  group_activity_bucket_seconds: 2
+  group_activity_key_ttl_seconds: 30
+  group_activity_warn_fanout_work: 15000
+  group_activity_active_fanout_work: 60000
+  group_activity_large_group_online_threshold: 2000
+  group_member_state_ttl_seconds: 600
   group_member_negative_ttl_seconds: 120
   history_default_limit: 20
   history_max_limit: 30

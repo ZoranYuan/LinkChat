@@ -12,14 +12,14 @@ export default defineConfig({
     },
     proxy: {
       "/api": {
-        target: "http://localhost:8081",
+        target: "http://localhost:8001",
         changeOrigin: true,
         ws: true,
       },
-      "/group-agent": {
-        target: "http://dl_container:8000",
+      "/group-agent/": {
+        target: "http://dl_container:8003",
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/group-agent/, "/api/v1"),
+        rewrite: (path) => path.replace(/^\/group-agent\//, "/api/v1/"),
       },
     },
   },

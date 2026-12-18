@@ -197,22 +197,23 @@ type WebSocketConfig struct {
 }
 
 type MessageConfig struct {
-	LargeGroupNoticeLingerMilliseconds int   `yaml:"large_group_notice_linger_milliseconds"`
-	LargeGroupNoticeShardCount         int   `yaml:"large_group_notice_shard_count"`
-	GroupActivityWindowSeconds         int   `yaml:"group_activity_window_seconds"`
-	GroupActivityBucketSeconds         int   `yaml:"group_activity_bucket_seconds"`
-	GroupActivityKeyTTLSeconds         int   `yaml:"group_activity_key_ttl_seconds"`
-	GroupActivityWarnFanoutWork        int   `yaml:"group_activity_warn_fanout_work"`
-	GroupActivityActiveFanoutWork      int   `yaml:"group_activity_active_fanout_work"`
-	GroupMemberStateTTLSeconds         int   `yaml:"group_member_state_ttl_seconds"`
-	GroupMemberNegativeTTLSeconds      int   `yaml:"group_member_negative_ttl_seconds"`
-	HistoryDefaultLimit                int   `yaml:"history_default_limit"`
-	HistoryMaxLimit                    int   `yaml:"history_max_limit"`
-	OfflinePageSize                    int   `yaml:"offline_page_size"`
-	MaxSyncSeqs                        int   `yaml:"max_sync_seqs"`
-	MemberQueryTimeoutSeconds          int   `yaml:"member_query_timeout_seconds"`
-	MaxIdentifierLength                int   `yaml:"max_identifier_length"`
-	AttachmentTTLSeconds               int64 `yaml:"attachment_ttl_seconds"`
+	LargeGroupNoticeLingerMilliseconds     int   `yaml:"large_group_notice_linger_milliseconds"`
+	LargeGroupNoticeShardCount             int   `yaml:"large_group_notice_shard_count"`
+	GroupActivityWindowSeconds             int   `yaml:"group_activity_window_seconds"`
+	GroupActivityBucketSeconds             int   `yaml:"group_activity_bucket_seconds"`
+	GroupActivityKeyTTLSeconds             int   `yaml:"group_activity_key_ttl_seconds"`
+	GroupActivityWarnFanoutWork            int   `yaml:"group_activity_warn_fanout_work"`
+	GroupActivityActiveFanoutWork          int   `yaml:"group_activity_active_fanout_work"`
+	GroupActivityLargeGroupOnlineThreshold int   `yaml:"group_activity_large_group_online_threshold"`
+	GroupMemberStateTTLSeconds             int   `yaml:"group_member_state_ttl_seconds"`
+	GroupMemberNegativeTTLSeconds          int   `yaml:"group_member_negative_ttl_seconds"`
+	HistoryDefaultLimit                    int   `yaml:"history_default_limit"`
+	HistoryMaxLimit                        int   `yaml:"history_max_limit"`
+	OfflinePageSize                        int   `yaml:"offline_page_size"`
+	MaxSyncSeqs                            int   `yaml:"max_sync_seqs"`
+	MemberQueryTimeoutSeconds              int   `yaml:"member_query_timeout_seconds"`
+	MaxIdentifierLength                    int   `yaml:"max_identifier_length"`
+	AttachmentTTLSeconds                   int64 `yaml:"attachment_ttl_seconds"`
 }
 
 type Server struct {
