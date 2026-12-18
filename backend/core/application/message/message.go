@@ -14,46 +14,47 @@ import (
 
 	"IM_backend/configs"
 	conversationapp "IM_backend/core/application/conversation"
+	groupapp "IM_backend/core/application/group"
+	permission "IM_backend/core/application/ports/cache"
 	groupunreadcache "IM_backend/core/application/ports/cache/agent"
 	conversationcache "IM_backend/core/application/ports/cache/conversation"
 	filecache "IM_backend/core/application/ports/cache/file"
 	friendcache "IM_backend/core/application/ports/cache/friend"
-	messagecacheport "IM_backend/core/application/ports/cache/message"
 	groupcache "IM_backend/core/application/ports/cache/group"
+	messagecacheport "IM_backend/core/application/ports/cache/message"
 	eventport "IM_backend/core/application/ports/events"
 	inboxport "IM_backend/core/application/ports/inbox"
 	realtimeport "IM_backend/core/application/ports/realtime"
 	"IM_backend/core/application/ports/transaction"
-	groupapp "IM_backend/core/application/group"
 	domainconversation "IM_backend/core/domain/conversation"
 	domainfile "IM_backend/core/domain/file"
 	domainfriend "IM_backend/core/domain/friend"
-	domainmessage "IM_backend/core/domain/message"
 	domaingroup "IM_backend/core/domain/group"
+	domainmessage "IM_backend/core/domain/message"
 	messagecache "IM_backend/core/infra/cache/message"
 )
 
 type MessageApplication struct {
 	messageCache                 messagecacheport.MessageCache
 	inboxRepository              inboxport.InboxRepository
-	groupMemberCache              groupcache.GroupMemberCache
-	groupCache                    groupcache.GroupCache
-	groupApplication              *groupapp.GroupApplication
-	groupUnreadSnapshotCache      groupunreadcache.GroupUnreadSnapshotCache
+	groupMemberCache             groupcache.GroupMemberCache
+	groupCache                   groupcache.GroupCache
+	groupApplication             *groupapp.GroupApplication
+	groupUnreadSnapshotCache     groupunreadcache.GroupUnreadSnapshotCache
 	messageRepository            domainmessage.MessageRepository
 	txManager                    transaction.Manager
 	userConversationRepository   domainconversation.UserConversationRepository
 	conversationRepository       domainconversation.ConversationRepository
 	conversationApplication      *conversationapp.ConversationApplication
 	friendRepository             domainfriend.FriendRepository
-	friendRelationCache          friendcache.RelationCache
+	friendRelationCache          friendcache.FriendRelationCache
 	fileRepository               domainfile.FileRepository
 	fileCache                    filecache.FileCache
 	messageStickerRepository     domainmessage.MessageStickerRepository
 	messageAttachmentsRepository domainmessage.MessageAttachmentRepository
 	messageProducer              eventport.Publisher
 	userDelivery                 realtimeport.UserDelivery
-	groupMemberRepository         domaingroup.GroupMemberRepository
+	groupMemberRepository        domaingroup.GroupMemberRepository
 	sf                           singleflight.Group
 	config                       configs.Config
 }
@@ -77,7 +78,7 @@ func NewMessageApplication(
 	userConversationRepository domainconversation.UserConversationRepository,
 	conversationRepository domainconversation.ConversationRepository,
 	friendRepository domainfriend.FriendRepository,
-	friendRelationCache friendcache.RelationCache,
+	friendRelationCache friendcache.FriendRelationCache,
 	fileRepository domainfile.FileRepository,
 	fileCache filecache.FileCache,
 	messageStickerRepository domainmessage.MessageStickerRepository,
@@ -93,15 +94,15 @@ func NewMessageApplication(
 	app := &MessageApplication{
 		messageCache:                 messageCache,
 		inboxRepository:              inboxRepository,
-		groupMemberCache:              groupMemberCache,
-		groupCache:                    groupCache,
-		groupUnreadSnapshotCache:      groupUnreadSnapshotCache,
+		groupMemberCache:             groupMemberCache,
+		groupCache:                   groupCache,
+		groupUnreadSnapshotCache:     groupUnreadSnapshotCache,
 		txManager:                    txManager,
 		messageRepository:            messageRepository,
 		conversationRepository:       conversationRepository,
 		userConversationRepository:   userConversationRepository,
-		groupApplication:              groupApplication,
-		groupMemberRepository:         groupMemberRepository,
+		groupApplication:             groupApplication,
+		groupMemberRepository:        groupMemberRepository,
 		friendRepository:             friendRepository,
 		friendRelationCache:          friendRelationCache,
 		fileRepository:               fileRepository,
@@ -208,7 +209,7 @@ func (ma *MessageApplication) authorizeSend(ctx context.Context, info *conversat
 		if info.GroupID == "" {
 			return ErrForbidden
 		}
-		return ma.isGroupConvMember(ctx, senderID, info.GroupID)
+		return ma.authorizeGroupSend(ctx, senderID, info.GroupID)
 	case domainconversation.PrivateChat:
 		var peerID string
 		switch senderID {
@@ -254,6 +255,13 @@ func (ma *MessageApplication) isFriendPair(ctx context.Context, userID, friendUs
 			}
 		}
 
+		var version string
+		if ma.friendRelationCache != nil {
+			v, e := ma.friendRelationCache.Version(queryCtx, first, second)
+			if e == nil {
+				version = v
+			}
+		}
 		relations, err := ma.friendRepository.ListFriendsByUserPairs(queryCtx, pairs)
 		if err != nil {
 			return nil, err
@@ -268,17 +276,23 @@ func (ma *MessageApplication) isFriendPair(ctx context.Context, userID, friendUs
 		firstCache := friendCacheRelation(firstFriend)
 		secondCache := friendCacheRelation(secondFriend)
 		areFriends := isActiveFriendRelation(firstCache) && isActiveFriendRelation(secondCache)
-		if ma.friendRelationCache != nil {
+		if version != "" {
 			ttlSeconds := ma.config.Cache.FriendRelation.NegativeTTLSeconds
 			if areFriends {
 				ttlSeconds = ma.config.Cache.FriendRelation.TTLSeconds
 			}
 			if ttlSeconds > 0 {
 				ttl := time.Duration(ttlSeconds) * time.Second
-				if cacheErr := ma.friendRelationCache.Set(queryCtx, pairs[0].UserID, pairs[0].FriendUserID, firstCache, ttl); cacheErr != nil {
+				if cacheErr := ma.friendRelationCache.Set(queryCtx, pairs[0].UserID, pairs[0].FriendUserID, firstCache, ttl, version); cacheErr != nil {
+					if errors.Is(cacheErr, permission.ErrVersionChanged) {
+						return nil, cacheErr
+					}
 					log.Printf("回填好友关系缓存失败：user=%s friend=%s error=%v", pairs[0].UserID, pairs[0].FriendUserID, cacheErr)
 				}
-				if cacheErr := ma.friendRelationCache.Set(queryCtx, pairs[1].UserID, pairs[1].FriendUserID, secondCache, ttl); cacheErr != nil {
+				if cacheErr := ma.friendRelationCache.Set(queryCtx, pairs[1].UserID, pairs[1].FriendUserID, secondCache, ttl, version); cacheErr != nil {
+					if errors.Is(cacheErr, permission.ErrVersionChanged) {
+						return nil, cacheErr
+					}
 					log.Printf("回填好友关系缓存失败：user=%s friend=%s error=%v", pairs[1].UserID, pairs[1].FriendUserID, cacheErr)
 				}
 			}
@@ -307,7 +321,80 @@ func isActiveFriendRelation(relation *friendcache.Relation) bool {
 	return relation != nil && relation.Exists && relation.Status == int(domainfriend.StatusFriend)
 }
 
+func checkGroupMemberState(state *groupcache.MemberState) error {
+	switch {
+	case state == nil:
+		return ErrNotGroupMember
+	case state.Status == domaingroup.Active:
+		return nil
+	case state.Status == domaingroup.Muted && state.MuteUntil != nil && *state.MuteUntil <= time.Now().UnixMilli():
+		return nil
+	case state.Status == domaingroup.Kicked || state.Status == domaingroup.Muted:
+		return ErrForbidden
+	default:
+		return ErrNotGroupMember
+	}
+}
+
+// 发送端通过 Pipeline 读取群和成员缓存；读取历史消息仍使用数据库鉴权。
+func (ma *MessageApplication) authorizeGroupSend(ctx context.Context, userID, groupID string) error {
+	var cached groupcache.AccessSnapshot
+	if ma.groupMemberCache != nil {
+		var err error
+		cached, err = ma.groupMemberCache.GetGroupAccess(ctx, groupID, userID)
+		if err != nil {
+			log.Printf("读取群发送权限缓存失败 group=%s err=%v", groupID, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	group := cached.Group
+	if group == nil {
+		if ma.groupApplication == nil {
+			return errors.New("群聊服务未配置")
+		}
+		var err error
+		group, err = ma.groupApplication.LoadGroupInfo(ctx, groupID)
+		if errors.Is(err, domaingroup.ErrGroupNotFound) {
+			return ErrNotGroupMember
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if group.Status != domaingroup.Normal {
+		return ErrNotGroupMember
+	}
+	if cached.MemberHit {
+		return checkGroupMemberState(cached.Member)
+	}
+	return ma.loadGroupMember(ctx, userID, groupID)
+}
+
 func (ma *MessageApplication) isGroupConvMember(ctx context.Context, userID, groupID string) error {
+	if ma.groupMemberRepository == nil {
+		return errors.New("群聊成员仓储未配置")
+	}
+	allowed, err := ma.groupMemberRepository.HasAccess(ctx, groupID, userID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		if ma.groupMemberCache != nil {
+			_ = ma.groupMemberCache.DeleteMember(ctx, groupID, userID)
+		}
+		return ErrNotGroupMember
+	}
+	if ma.groupMemberCache != nil {
+		if cached, ok, _ := ma.groupMemberCache.GetMember(ctx, groupID, userID); ok && cached != nil {
+			return checkGroupMemberState(cached)
+		}
+	}
+	return ma.loadGroupMember(ctx, userID, groupID)
+}
+
+func (ma *MessageApplication) loadGroupMember(ctx context.Context, userID, groupID string) error {
 	if ma.groupMemberRepository == nil {
 		return errors.New("群聊成员仓储未配置")
 	}
@@ -315,49 +402,42 @@ func (ma *MessageApplication) isGroupConvMember(ctx context.Context, userID, gro
 	resultCh := ma.sf.DoChan(key, func() (any, error) {
 		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(ma.config.Message.MemberQueryTimeoutSeconds)*time.Second)
 		defer cancel()
-		var state *groupcache.MemberState
-		var hit bool
+		var version string
 		if ma.groupMemberCache != nil {
-			var err error
-			state, hit, err = ma.groupMemberCache.GetMember(queryCtx, groupID, userID)
-			if err != nil {
-				hit = false
+			v, e := ma.groupMemberCache.MemberVersion(queryCtx, groupID)
+			if e == nil {
+				version = v
 			}
 		}
-		if !hit {
-			member, err := ma.groupMemberRepository.FindGroupMemberByUserIDAndGroupID(userID, groupID)
-			if err != nil && !errors.Is(err, domaingroup.ErrMemberNotFound) {
+		member, err := ma.groupMemberRepository.FindGroupMemberByUserIDAndGroupID(userID, groupID)
+		if err != nil {
+			if errors.Is(err, domaingroup.ErrMemberNotFound) {
+				if version != "" {
+					_ = ma.groupMemberCache.SetMemberNotFound(queryCtx, groupID, userID, version)
+				}
+				return nil, nil
+			}
+			return nil, err
+		}
+		state := &groupcache.MemberState{
+			Status: member.Status, Role: member.Role, MuteUntil: member.MuteUntil,
+		}
+		if version != "" {
+			if err := ma.groupMemberCache.SetMember(queryCtx, groupID, userID, state, version); errors.Is(err, permission.ErrVersionChanged) {
 				return nil, err
 			}
-			if member == nil || errors.Is(err, domaingroup.ErrMemberNotFound) {
-				if ma.groupMemberCache != nil {
-					_ = ma.groupMemberCache.SetMemberNotFound(queryCtx, groupID, userID)
-				}
-				return nil, ErrNotGroupMember
-			}
-			state = &groupcache.MemberState{Status: member.Status, Role: member.Role, MuteUntil: member.MuteUntil, Version: member.Version}
-			if ma.groupMemberCache != nil {
-				_, _ = ma.groupMemberCache.SetMemberIfVersionGreater(queryCtx, groupID, userID, state)
-			}
 		}
-		switch {
-		case state == nil:
-			return nil, ErrNotGroupMember
-		case state.Status == domaingroup.Active:
-			return nil, nil
-		case state.Status == domaingroup.Muted && state.MuteUntil != nil && *state.MuteUntil <= time.Now().UnixMilli():
-			return nil, nil
-		case state.Status == domaingroup.Kicked || state.Status == domaingroup.Muted:
-			return nil, ErrForbidden
-		default:
-			return nil, ErrNotGroupMember
-		}
+		return state, nil
 	})
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case result := <-resultCh:
-		return result.Err
+		if result.Err != nil {
+			return result.Err
+		}
+		state, _ := result.Val.(*groupcache.MemberState)
+		return checkGroupMemberState(state)
 	}
 }
 

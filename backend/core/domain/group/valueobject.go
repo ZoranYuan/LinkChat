@@ -10,7 +10,8 @@ var (
 type GroupStatus int
 
 var (
-	Normal GroupStatus = 1
+	Normal    GroupStatus = 1
+	Dissolved GroupStatus = 2
 )
 
 type GroupMemberStatus int

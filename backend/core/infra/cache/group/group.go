@@ -143,7 +143,7 @@ func (rc *GroupCache) WarmRecentMessageEvents(ctx context.Context, conversationI
 	})
 
 	args := make([]interface{}, 0, len(orderedEvents)*2+2)
-	args = append(args, rc.config.Cache.GroupMessages.MaxEntries, int64(rc.config.Cache.GroupMessages.TTLSeconds)*int64(time.Second/time.Millisecond))
+	args = append(args, rc.config.Cache.GroupMessages.MaxEntries, sharedcache.Jitter(time.Duration(rc.config.Cache.GroupMessages.TTLSeconds)*time.Second).Milliseconds())
 	for _, event := range orderedEvents {
 		if event.Seq <= 0 {
 			return errors.New("消息 seq 必须大于 0")

@@ -33,7 +33,7 @@ type transferPayload struct {
 type MessageTransferHandler struct {
 	conversationApplication *conversationapp.ConversationApplication
 	delivery                *handlers.MessageDelivery
-	groupCache               groupcache.GroupCache
+	groupCache              groupcache.GroupCache
 	config                  configs.Config
 }
 
@@ -46,7 +46,7 @@ func NewMessageTransferHandler(
 	return &MessageTransferHandler{
 		conversationApplication: app,
 		delivery:                delivery,
-		groupCache:               groupCache,
+		groupCache:              groupCache,
 		config:                  config,
 	}
 }
@@ -111,11 +111,15 @@ func (h *MessageTransferHandler) trackGroupActivity(
 		level = groupcache.GroupActivityNormal
 	}
 
-	if level >= groupcache.GroupActivityWarn {
-		// 当达到 warn 级别，需要对消息进行预热
+	threshold := h.config.Message.GroupActivityLargeGroupOnlineThreshold
+	largeGroup := threshold > 0 && onlineCount >= threshold
+
+	if largeGroup || level >= groupcache.GroupActivityWarn {
 		if err := h.groupCache.WarmRecentMessageEvents(ctx, ev.ConversationID, []eventport.MessagePushEvent{ev}); err != nil {
 			log.Printf("活跃期预热近期消息缓存失败：conv=%s seq=%d err=%v", ev.ConversationID, ev.Seq, err)
 		}
 	}
-	return level >= groupcache.GroupActivityActive
+
+	// 大群聊按人数直接拉；小群聊仍按活跃度（30 秒窗口 fanoutWork）判级。
+	return largeGroup || level >= groupcache.GroupActivityActive
 }

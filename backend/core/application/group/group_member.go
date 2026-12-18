@@ -31,63 +31,41 @@ func (ra *GroupApplication) Join(ctx context.Context, userID, inviteCode string)
 	conversationID := conversation.ConversationID
 
 	var persistedMember *domaingroup.GroupMember
-	group, err := ra.GetActiveGroup(ctx, groupID)
-	if err != nil {
-		return nil, nil, err
-	}
+	var group *domaingroup.Group
 
-	if err := ra.txManager.WithinTransaction(ctx, func(tx any) error {
+	if err := ra.changeMembership(ctx, groupID, func(tx any) error {
 		transactionGroupRepository := ra.groupRepository.WithTx(tx)
+		locked, lockErr := transactionGroupRepository.LockActive(ctx, groupID)
+		if lockErr != nil {
+			return lockErr
+		}
+		group = locked
 
-		member, err := ra.groupMemberRepository.WithTx(tx).FindGroupMemberByUserIDAndGroupID(userID, groupID)
-
-		switch {
-		case errors.Is(err, domaingroup.ErrMemberNotFound):
-			// 第一次加入
-			newGroupMember := domaingroup.NewGroupMember(userID, groupID, domaingroup.RegularUser)
-			newGroupMember.Join()
-
-			updated, err := transactionGroupRepository.IncrementMemberCount(ctx, groupID, int(domaingroup.Normal))
-			if err != nil {
-				return err
-			}
-			if !updated {
-				if _, checkErr := transactionGroupRepository.FindGroupByGroupIDAndStatus(groupID, int(domaingroup.Normal)); checkErr != nil {
-					return checkErr
-				}
-				return ErrGroupFull
-			}
-
-			persistedMember, err = ra.groupMemberRepository.WithTx(tx).JoinGroup(newGroupMember)
-
-			if err != nil {
-				return err
-			}
-		case err != nil:
+		_, err := ra.groupMemberRepository.WithTx(tx).FindGroupMemberByUserIDAndGroupID(userID, groupID)
+		if err == nil {
+			return domaingroup.ErrDuplicateCreation
+		}
+		if !errors.Is(err, domaingroup.ErrMemberNotFound) {
 			return err
+		}
 
-		default:
-			// 重新加入
-			if err := member.ReJoin(); err != nil {
-				return err
-			}
+		newGroupMember := domaingroup.NewGroupMember(userID, groupID, domaingroup.RegularUser)
+		newGroupMember.Join()
 
-			updated, err := transactionGroupRepository.IncrementMemberCount(ctx, groupID, int(domaingroup.Normal))
-			if err != nil {
-				return err
+		updated, err := transactionGroupRepository.IncrementMemberCount(ctx, groupID, int(domaingroup.Normal))
+		if err != nil {
+			return err
+		}
+		if !updated {
+			if _, checkErr := transactionGroupRepository.FindGroupByGroupIDAndStatus(groupID, int(domaingroup.Normal)); checkErr != nil {
+				return checkErr
 			}
-			if !updated {
-				if _, checkErr := transactionGroupRepository.FindGroupByGroupIDAndStatus(groupID, int(domaingroup.Normal)); checkErr != nil {
-					return checkErr
-				}
-				return ErrGroupFull
-			}
+			return ErrGroupFull
+		}
 
-			if err := ra.groupMemberRepository.WithTx(tx).RejoinGroup(member); err != nil {
-				return err
-			}
-
-			persistedMember = member
+		persistedMember, err = ra.groupMemberRepository.WithTx(tx).JoinGroup(newGroupMember)
+		if err != nil {
+			return err
 		}
 		group.MemberCount++
 
@@ -114,56 +92,14 @@ func (ra *GroupApplication) Join(ctx context.Context, userID, inviteCode string)
 		}
 
 		return nil
-	}); err != nil {
+	}, func() { ra.sessions.JoinOnlineGroup(groupID, userID) }); err != nil {
 		return nil, nil, err
 	}
 	ra.invalidateGroupMember(ctx, groupID, userID)
-	ra.invalidateGroupInfo(ctx, groupID)
 
 	return toGroupMemberDTO(persistedMember), toGroupAppDTO(group, ""), nil
 }
 
 func (ra *GroupApplication) Leave(ctx context.Context, userID, groupID string) error {
-	if err := ra.txManager.WithinTransaction(ctx, func(tx any) error {
-		groupMember, err := ra.groupMemberRepository.WithTx(tx).FindGroupMemberByUserIDAndGroupID(userID, groupID)
-		if err != nil {
-			return err
-		}
-
-		if groupMember == nil {
-			return ErrNotGroupMember
-		}
-
-		if err := groupMember.Leave(); err != nil {
-			return err
-		}
-
-		if err := ra.groupMemberRepository.WithTx(tx).LeaveGroup(groupMember, []int{int(domaingroup.Active), int(domaingroup.Muted)}); err != nil {
-			if errors.Is(err, domaingroup.ErrVersionConflict) {
-				return ErrConcurrentUpdate
-			}
-			return ErrUnknown
-		}
-		updated, err := ra.groupRepository.WithTx(tx).DecrementMemberCount(ctx, groupID, int(domaingroup.Normal))
-		if err != nil {
-			return err
-		}
-		if !updated {
-			return ErrConcurrentUpdate
-		}
-		conversation, err := ra.conversationRepository.WithTx(tx).FindConversationByGroupID(ctx, groupID)
-		if err != nil {
-			return err
-		}
-		if conversation == nil {
-			return conversationapp.ErrConversationNotFound
-		}
-		return ra.userConversationRepository.WithTx(tx).DelUserConversation(ctx, userID, conversation.ConversationID)
-	}); err != nil {
-		return err
-	}
-	ra.invalidateGroupMember(ctx, groupID, userID)
-	ra.invalidateGroupInfo(ctx, groupID)
-
-	return nil
+	return ra.remove(ctx, userID, groupID, userID, false)
 }

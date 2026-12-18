@@ -46,7 +46,23 @@ func (r *GroupMemberRepository) ListGroupMembersByGroupIDAndUserIDs(ctx context.
 	}
 	var rows []GroupMemberModel
 	if err := r.db.WithContext(ctx).
-		Where("group_id = ? AND user_id IN ?", groupID, userIDs).
+		Joins("JOIN `groups` AS g ON g.group_id = group_members.group_id AND g.status = ?", domaingroup.Normal).
+		Where("group_members.group_id = ? AND group_members.user_id IN ?", groupID, userIDs).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	members := make([]*domaingroup.GroupMember, 0, len(rows))
+	for _, row := range rows {
+		members = append(members, memberToDomain(row))
+	}
+	return members, nil
+}
+
+func (r *GroupMemberRepository) ListAllGroupMembers(ctx context.Context, groupID string) ([]*domaingroup.GroupMember, error) {
+	var rows []GroupMemberModel
+	if err := r.db.WithContext(ctx).
+		Select("group_id", "user_id", "status", "role").
+		Where("group_id = ? AND status IN ?", groupID, []int{int(domaingroup.Active), int(domaingroup.Muted)}).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -63,32 +79,6 @@ func (r *GroupMemberRepository) ListActiveGroupIDsByUserID(userID string) ([]str
 		Where("user_id = ? AND status IN ?", userID, []int{int(domaingroup.Active), int(domaingroup.Muted)}).
 		Pluck("group_id", &groupIDs).Error
 	return groupIDs, err
-}
-
-func (r *GroupMemberRepository) RejoinGroup(
-	member *domaingroup.GroupMember,
-) error {
-	result := r.db.Model(&GroupMemberModel{}).
-		Where("group_id = ? AND user_id = ?", member.GroupID, member.UserID).
-		Where("status = ?", domaingroup.Left).
-		Where("version = ?", member.Version).
-		Updates(map[string]any{
-			"status":     domaingroup.Active,
-			"join_time":  member.JoinTime,
-			"leave_time": nil,
-			"mute_util":  nil,
-			"version":    gorm.Expr("version + 1"),
-		})
-
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return domaingroup.ErrVersionConflict
-	}
-
-	member.Version++
-	return nil
 }
 
 func (r *GroupMemberRepository) JoinGroup(domain *domaingroup.GroupMember) (*domaingroup.GroupMember, error) {
@@ -115,29 +105,26 @@ func (r *GroupMemberRepository) JoinGroup(domain *domaingroup.GroupMember) (*dom
 	return memberToDomain(model), nil
 }
 
-func (r *GroupMemberRepository) LeaveGroup(domain *domaingroup.GroupMember, status []int) error {
-	var m = memberToModel(domain)
-
-	updates := map[string]interface{}{
-		"status":     m.Status,
-		"leave_time": m.LeaveTime,
-		"version":    gorm.Expr("version + 1"),
+func (r *GroupMemberRepository) DeleteGroupMember(ctx context.Context, groupID, userID string) error {
+	result := r.db.WithContext(ctx).Where("group_id = ? AND user_id = ?", groupID, userID).Delete(&GroupMemberModel{})
+	if result.Error != nil {
+		return result.Error
 	}
-	res := r.db.Model(&GroupMemberModel{}).
-		Where("group_id = ? AND user_id = ?", domain.GroupID, domain.UserID).
-		Where("status IN ?", status).
-		Where("version = ?", m.Version).
-		Updates(updates)
-
-	if res.Error != nil {
-		return res.Error
+	if result.RowsAffected != 1 {
+		return domaingroup.ErrMemberNotFound
 	}
-
-	if res.RowsAffected == 0 {
-		return domaingroup.ErrVersionConflict
-	}
-
-	domain.Version++
-
 	return nil
+}
+
+func (r *GroupMemberRepository) DeleteAll(ctx context.Context, id string) error {
+	return r.db.WithContext(ctx).Where("group_id = ?", id).Delete(&GroupMemberModel{}).Error
+}
+
+// 即使 Redis 仍有旧的成员状态，也必须同时满足当前群有效且成员仍在群内。
+func (r *GroupMemberRepository) HasAccess(ctx context.Context, id, user string) (bool, error) {
+	var count int64
+	err := r.db.WithContext(ctx).Model(&GroupMemberModel{}).
+		Joins("JOIN `groups` AS g ON g.group_id = group_members.group_id AND g.status = ?", domaingroup.Normal).
+		Where("group_members.group_id = ? AND group_members.user_id = ? AND group_members.status IN ?", id, user, []domaingroup.GroupMemberStatus{domaingroup.Active, domaingroup.Muted}).Count(&count).Error
+	return count == 1, err
 }

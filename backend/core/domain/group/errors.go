@@ -6,7 +6,6 @@ import (
 
 var (
 	ErrDuplicateCreation = errors.New("群聊已存在")
-	ErrDuplicateJoin     = errors.New("请勿重复加入群聊")
 	ErrDuplicateLeave    = errors.New("请勿重复退出群聊")
 	ErrInviteCodeExpired = errors.New("邀请码已过期")
 	ErrGroupNameRequired  = errors.New("群聊名称不能为空")

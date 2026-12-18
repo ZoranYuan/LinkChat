@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -11,20 +12,21 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"IM_backend/configs"
+	permission "IM_backend/core/application/ports/cache"
 	groupcache "IM_backend/core/application/ports/cache/group"
 	domainconversation "IM_backend/core/domain/conversation"
-	domainmessage "IM_backend/core/domain/message"
 	domaingroup "IM_backend/core/domain/group"
+	domainmessage "IM_backend/core/domain/message"
 	domainuser "IM_backend/core/domain/user"
 )
 
 type GroupAgentApplication struct {
-	groupMemberRepository       domaingroup.GroupMemberRepository
+	groupMemberRepository      domaingroup.GroupMemberRepository
 	conversationRepository     domainconversation.ConversationRepository
 	userConversationRepository domainconversation.UserConversationRepository
 	messageRepository          domainmessage.MessageRepository
 	userRepository             domainuser.UserRepository
-	groupMemberCache            groupcache.GroupMemberCache
+	groupMemberCache           groupcache.GroupMemberCache
 	config                     configs.MessageConfig
 	grpcConfig                 configs.GRPCConfig
 	sf                         singleflight.Group
@@ -41,12 +43,12 @@ func NewGroupAgentApplication(
 	grpcConfig configs.GRPCConfig,
 ) *GroupAgentApplication {
 	return &GroupAgentApplication{
-		groupMemberRepository:       groupMemberRepository,
+		groupMemberRepository:      groupMemberRepository,
 		conversationRepository:     conversationRepository,
 		userConversationRepository: userConversationRepository,
 		userRepository:             userRepository,
 		messageRepository:          messageRepository,
-		groupMemberCache:            groupMemberCache,
+		groupMemberCache:           groupMemberCache,
 		config:                     config,
 		grpcConfig:                 grpcConfig,
 	}
@@ -224,37 +226,49 @@ func (ra *GroupAgentApplication) VerifyGroupAccess(ctx context.Context, groupID,
 		return "", ErrGroupAgentAccessDenied
 	}
 
-	state, hit, err := ra.groupMemberCache.GetMember(ctx, groupID, userID)
-	if err != nil || !hit {
-		resultCh := ra.sf.DoChan("group-member:"+groupID+":"+userID, func() (any, error) {
+	allowed, err := ra.groupMemberRepository.HasAccess(ctx, groupID, userID)
+	if err != nil {
+		return "", err
+	}
+	if !allowed {
+		if ra.groupMemberCache != nil {
+			_ = ra.groupMemberCache.DeleteMember(ctx, groupID, userID)
+		}
+		return "", ErrGroupAgentAccessDenied
+	}
+	var state *groupcache.MemberState
+	if cached, found, err := ra.groupMemberCache.GetMember(ctx, groupID, userID); err == nil && found {
+		state = cached
+	}
+	if state == nil {
+		resultCh := ra.sf.DoChan("group_member:"+groupID+":"+userID, func() (any, error) {
 			queryCtx, cancel := context.WithTimeout(
 				context.WithoutCancel(ctx),
 				time.Duration(ra.config.MemberQueryTimeoutSeconds)*time.Second,
 			)
 			defer cancel()
 
-			// 合并回源前再次读取缓存，复用其他请求已回填的成员状态。
-			if cached, found, err := ra.groupMemberCache.GetMember(queryCtx, groupID, userID); err == nil && found {
-				return cached, nil
-			}
-			members, err := ra.groupMemberRepository.ListGroupMembersByGroupIDAndUserIDs(queryCtx, groupID, []string{userID})
+			version, versionErr := ra.groupMemberCache.MemberVersion(queryCtx, groupID)
+			member, err := ra.groupMemberRepository.FindGroupMemberByUserIDAndGroupID(userID, groupID)
 			if err != nil {
+				if errors.Is(err, domaingroup.ErrMemberNotFound) {
+					if versionErr == nil {
+						_ = ra.groupMemberCache.SetMemberNotFound(queryCtx, groupID, userID, version)
+					}
+					return nil, nil
+				}
 				return nil, err
 			}
-			if len(members) == 0 || members[0] == nil {
-				if err := ra.groupMemberCache.SetMemberNotFound(queryCtx, groupID, userID); err != nil {
-					log.Printf("回填 Group Agent 成员空缓存失败：group=%s user=%s err=%v", groupID, userID, err)
-				}
-				return nil, ErrGroupAgentAccessDenied
-			}
-			member := members[0]
 			memberState := &groupcache.MemberState{
-				Status:    member.Status,
-				Role:      member.Role,
-				MuteUntil: member.MuteUntil,
-				Version:   member.Version,
+				Status: member.Status, Role: member.Role, MuteUntil: member.MuteUntil,
 			}
-			if _, err := ra.groupMemberCache.SetMemberIfVersionGreater(queryCtx, groupID, userID, memberState); err != nil {
+			if versionErr != nil {
+				return memberState, nil
+			}
+			if err := ra.groupMemberCache.SetMember(queryCtx, groupID, userID, memberState, version); err != nil {
+				if errors.Is(err, permission.ErrVersionChanged) {
+					return nil, ErrGroupAgentAccessDenied
+				}
 				log.Printf("回填 Group Agent 成员缓存失败：group=%s user=%s err=%v", groupID, userID, err)
 			}
 			return memberState, nil
@@ -266,7 +280,7 @@ func (ra *GroupAgentApplication) VerifyGroupAccess(ctx context.Context, groupID,
 			if result.Err != nil {
 				return "", result.Err
 			}
-			state = result.Val.(*groupcache.MemberState)
+			state, _ = result.Val.(*groupcache.MemberState)
 		}
 	}
 	if state == nil || (state.Status != domaingroup.Active && state.Status != domaingroup.Muted) {

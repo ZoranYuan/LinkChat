@@ -28,3 +28,7 @@ func GroupInviteKey(groupID string) string {
 func GroupMembersKey(groupID string) string {
 	return keycache.GroupMembers(groupID)
 }
+
+func GroupMemberKey(groupID, userID string) string {
+	return keycache.GroupMember(groupID, userID)
+}

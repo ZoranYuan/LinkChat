@@ -17,9 +17,9 @@ import (
 	conversationapp "IM_backend/core/application/conversation"
 	fileapp "IM_backend/core/application/file"
 	friendapp "IM_backend/core/application/friend"
+	groupapp "IM_backend/core/application/group"
 	messageapp "IM_backend/core/application/message"
 	ratelimitport "IM_backend/core/application/ports/ratelimit"
-	groupapp "IM_backend/core/application/group"
 	userapp "IM_backend/core/application/user"
 	infracache "IM_backend/core/infra/cache"
 	agentcache "IM_backend/core/infra/cache/agent"
@@ -27,22 +27,22 @@ import (
 	conversationcache "IM_backend/core/infra/cache/conversation"
 	filecache "IM_backend/core/infra/cache/file"
 	friendrelationcache "IM_backend/core/infra/cache/friend"
-	messagecache "IM_backend/core/infra/cache/message"
 	groupcache "IM_backend/core/infra/cache/group"
+	messagecache "IM_backend/core/infra/cache/message"
 	usercache "IM_backend/core/infra/cache/user"
 	"IM_backend/core/infra/database"
 	infraconversation "IM_backend/core/infra/database/conversation"
 	infrafile "IM_backend/core/infra/database/file"
 	infrafriend "IM_backend/core/infra/database/friend"
+	infragroup "IM_backend/core/infra/database/group"
 	infrainbox "IM_backend/core/infra/database/inbox"
 	inframessage "IM_backend/core/infra/database/message"
-	infragroup "IM_backend/core/infra/database/group"
 	infrauser "IM_backend/core/infra/database/user"
 	"IM_backend/core/infra/id/snowflake"
 	"IM_backend/core/infra/metrics"
 	mqhandler "IM_backend/core/infra/mq/handlers"
-	messagesend "IM_backend/core/infra/mq/handlers/message/send"
 	messageread "IM_backend/core/infra/mq/handlers/message/read"
+	messagesend "IM_backend/core/infra/mq/handlers/message/send"
 	"IM_backend/core/infra/mq/kafka"
 	"IM_backend/core/infra/ratelimit"
 	authsvc "IM_backend/core/infra/security/auth"
@@ -54,10 +54,10 @@ import (
 	filehttp "IM_backend/core/interfaces/http/file"
 	friendhttp "IM_backend/core/interfaces/http/friend"
 	friendrequesthttp "IM_backend/core/interfaces/http/friendrequest"
+	grouphttp "IM_backend/core/interfaces/http/group"
 	messagehttp "IM_backend/core/interfaces/http/message"
 	"IM_backend/core/interfaces/http/middleware"
 	monitoringhttp "IM_backend/core/interfaces/http/monitoring"
-	grouphttp "IM_backend/core/interfaces/http/group"
 	userhttp "IM_backend/core/interfaces/http/user"
 	"IM_backend/core/interfaces/ws"
 )
@@ -195,7 +195,7 @@ func main() {
 
 	friendRepository := infrafriend.NewFriendRepository(db)
 	friendRequestRepository := infrafriend.NewFriendRequestRepository(db)
-	friendRelationCache := friendrelationcache.NewRelationCache(redisClient)
+	friendRelationCache := friendrelationcache.NewFriendRelationCache(redisClient)
 	friendRequestApp := friendapp.NewFriendRequestApplication(
 		friendRequestRepository,
 		userRepository,
@@ -207,13 +207,12 @@ func main() {
 		idGenerator,
 		friendRelationCache,
 		cfg.Friend,
-		time.Duration(cfg.Cache.FriendRelation.TTLSeconds)*time.Second,
 	)
 	friendRequestHandler := friendrequesthttp.NewHandler(friendRequestApp)
 	friendRequestApp.SetConversationApplication(conversationApplication)
 	friendRequestApp.SetUserDelivery(realtimeGateway)
 
-	friendApp := friendapp.NewFriendApplication(friendRepository, userRepository)
+	friendApp := friendapp.NewFriendApplication(friendRepository, userRepository, txManager, friendRelationCache)
 	friendHandler := friendhttp.NewHandler(friendApp)
 
 	groupMemberRepository := infragroup.NewGroupMemberRepository(db)
@@ -249,6 +248,7 @@ func main() {
 		txManager,
 		idGenerator,
 		cfg.Group,
+		userRepository, realtimeGateway,
 	)
 	groupApp.SetGroupInfoCache(groupInfoCache, time.Duration(cfg.Cache.GroupInfo.TTLSeconds)*time.Second)
 	groupApp.SetConversationApplication(conversationApplication)

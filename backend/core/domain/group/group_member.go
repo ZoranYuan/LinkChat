@@ -44,25 +44,9 @@ func (member *GroupMember) Join() {
 	member.LeaveTime = nil
 }
 
-func (member *GroupMember) ReJoin() error {
-	if member.Status != Left {
-		return ErrDuplicateJoin
-	}
-
-	member.Status = Active
-	member.JoinTime = time.Now().UnixMilli()
-	member.MuteUntil = nil
-	member.LeaveTime = nil
-	return nil
-}
-
 func (member *GroupMember) Leave() error {
 	if member.Status != Muted && member.Status != Active {
 		return ErrDuplicateLeave
 	}
-	member.Status = Left
-	now := time.Now().UnixMilli()
-	member.LeaveTime = &now
-
 	return nil
 }

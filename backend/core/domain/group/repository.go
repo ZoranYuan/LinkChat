@@ -5,6 +5,9 @@ import (
 )
 
 type GroupRepository interface {
+	LockActive(context.Context, string) (*Group, error)
+	Rename(context.Context, string, string) error
+	Dissolve(context.Context, string) error
 	Create(domain *Group) error
 	WithTx(tx any) GroupRepository
 	FindGroupByGroupID(ctx context.Context, groupID string) (*Group, error)

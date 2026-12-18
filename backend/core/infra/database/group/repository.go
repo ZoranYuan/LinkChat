@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	domaingroup "IM_backend/core/domain/group"
 )
@@ -85,4 +86,32 @@ func (rr *GroupRepository) WithTx(tx any) domaingroup.GroupRepository {
 	return &GroupRepository{
 		db: tx.(*gorm.DB),
 	}
+}
+
+// LockActive 统一按群行、成员、会话关联的顺序加锁。
+func (rr *GroupRepository) LockActive(ctx context.Context, id string) (*domaingroup.Group, error) {
+	var row GroupModel
+	err := rr.db.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).Where("group_id = ? AND status = ?", id, domaingroup.Normal).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, domaingroup.ErrGroupNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return toDomain(row), nil
+}
+
+func (rr *GroupRepository) Rename(ctx context.Context, id, name string) error {
+	return rr.db.WithContext(ctx).Model(&GroupModel{}).Where("group_id = ? AND status = ?", id, domaingroup.Normal).Update("group_name", name).Error
+}
+
+func (rr *GroupRepository) Dissolve(ctx context.Context, id string) error {
+	result := rr.db.WithContext(ctx).Model(&GroupModel{}).Where("group_id = ? AND status = ?", id, domaingroup.Normal).Updates(map[string]any{"member_count": 0, "status": domaingroup.Dissolved})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return domaingroup.ErrVersionConflict
+	}
+	return nil
 }

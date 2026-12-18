@@ -3,29 +3,45 @@ package group
 import (
 	"context"
 	"errors"
+	"hash/crc32"
 	"log"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"IM_backend/configs"
 	conversationapp "IM_backend/core/application/conversation"
+	permission "IM_backend/core/application/ports/cache"
 	groupcache "IM_backend/core/application/ports/cache/group"
 	idport "IM_backend/core/application/ports/id"
 	"IM_backend/core/application/ports/transaction"
 	domainconversation "IM_backend/core/domain/conversation"
 	domaingroup "IM_backend/core/domain/group"
+	domainuser "IM_backend/core/domain/user"
 )
 
+type GroupSessions interface {
+	JoinOnlineGroup(groupID, userID string)
+	RemoveOnlineMember(groupID, userID string)
+	RemoveOnlineGroup(groupID string)
+}
+
 type GroupApplication struct {
+	membershipLocks            [256]sync.Mutex
+	infoLoads                  singleflight.Group
+	users                      domainuser.UserRepository
+	sessions                   GroupSessions
 	config                     configs.GroupConfig
-	groupRepository             domaingroup.GroupRepository
-	groupMemberRepository       domaingroup.GroupMemberRepository
+	groupRepository            domaingroup.GroupRepository
+	groupMemberRepository      domaingroup.GroupMemberRepository
 	userConversationRepository domainconversation.UserConversationRepository
 	conversationRepository     domainconversation.ConversationRepository
 	conversationApplication    *conversationapp.ConversationApplication
-	groupCache                  groupcache.GroupCache
-	groupMemberCache            groupcache.GroupMemberCache
-	groupInfoCache              groupcache.GroupInfoCache
-	groupInfoCacheTTL           time.Duration
+	groupCache                 groupcache.GroupCache
+	groupMemberCache           groupcache.GroupMemberCache
+	groupInfoCache             groupcache.GroupInfoCache
+	groupInfoCacheTTL          time.Duration
 	txManager                  transaction.Manager
 	idGenerator                idport.Generator
 }
@@ -39,15 +55,19 @@ func NewGroupApplication(groupRepository domaingroup.GroupRepository,
 	txManager transaction.Manager,
 	idGenerator idport.Generator,
 	config configs.GroupConfig,
+	users domainuser.UserRepository,
+	sessions GroupSessions,
 ) *GroupApplication {
 	return &GroupApplication{
+		users:                      users,
+		sessions:                   sessions,
 		config:                     config,
-		groupRepository:             groupRepository,
-		groupMemberRepository:       groupMemberRepository,
+		groupRepository:            groupRepository,
+		groupMemberRepository:      groupMemberRepository,
 		conversationRepository:     conversationRepository,
 		userConversationRepository: userConversationRepository,
-		groupCache:                  groupCache,
-		groupMemberCache:            groupMemberCache,
+		groupCache:                 groupCache,
+		groupMemberCache:           groupMemberCache,
 		txManager:                  txManager,
 		idGenerator:                idGenerator,
 	}
@@ -99,7 +119,7 @@ func (ra *GroupApplication) Create(ctx context.Context, userID, groupName, avata
 		return nil, ErrInviteCodeUnavailable
 	}
 
-	if err := ra.txManager.WithinTransaction(ctx, func(tx any) error {
+	if err := ra.changeMembership(ctx, groupID, func(tx any) error {
 		groupRepository := ra.groupRepository.WithTx(tx)
 		groupMemberRepository := ra.groupMemberRepository.WithTx(tx)
 		conversationRepository := ra.conversationRepository.WithTx(tx)
@@ -124,13 +144,13 @@ func (ra *GroupApplication) Create(ctx context.Context, userID, groupName, avata
 			return err
 		}
 		return nil
-	}); err != nil {
+	}, func() { ra.sessions.JoinOnlineGroup(groupID, userID) }); err != nil {
 		if cleanupErr := ra.groupCache.DeleteInviteCode(ctx, groupID); cleanupErr != nil {
 			log.Println("清理邀请码缓存失败：", cleanupErr)
 		}
 		return nil, err
 	}
-	ra.cacheGroupInfo(ctx, group)
+	ra.invalidateGroupMember(ctx, groupID, userID)
 	ra.conversationApplication.CacheConversationInfo(ctx, conversation)
 
 	return toGroupAppDTO(group, inviteCode), nil
@@ -170,6 +190,17 @@ func (ra *GroupApplication) Invite(ctx context.Context, userID, groupID string) 
 		return "", ErrInviteCodeUnavailable
 	}
 
+	// 写邀请码时可能恰逢解散。若解散已提交，清掉迟到的双向映射。
+	if _, err := ra.groupRepository.FindGroupByGroupIDAndStatus(groupID, int(domaingroup.Normal)); err != nil {
+		if errors.Is(err, domaingroup.ErrGroupNotFound) {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			if delErr := ra.groupCache.DeleteInviteCode(cleanup, groupID); delErr != nil {
+				log.Printf("清理失效邀请码失败 group=%s err=%v", groupID, delErr)
+			}
+		}
+		return "", err
+	}
 	return inviteCode, nil
 }
 
@@ -207,6 +238,15 @@ func (ra *GroupApplication) GetActiveGroups(ctx context.Context, groupIDs []stri
 			missIDs = append(missIDs, groupID)
 		}
 	}
+	var versions map[string]string
+	if ra.groupInfoCache != nil && len(missIDs) > 0 {
+		var err error
+		versions, err = ra.groupInfoCache.InfoVersions(ctx, missIDs)
+		if err != nil {
+			versions = nil
+			log.Printf("读取群版本失败: %v", err)
+		}
+	}
 	databaseGroups, err := ra.groupRepository.ListGroupsByIDs(ctx, missIDs)
 	if err != nil {
 		return nil, err
@@ -214,9 +254,23 @@ func (ra *GroupApplication) GetActiveGroups(ctx context.Context, groupIDs []stri
 	for _, group := range databaseGroups {
 		groupByID[group.GroupID] = group
 	}
-	if ra.groupInfoCache != nil && ra.groupInfoCacheTTL > 0 && len(databaseGroups) > 0 {
-		if err := ra.groupInfoCache.SetGroupInfos(ctx, databaseGroups, ra.groupInfoCacheTTL); err != nil {
-			log.Printf("批量回填群聊基础信息缓存失败：group_count=%d error=%v", len(databaseGroups), err)
+	if ra.groupInfoCache != nil && ra.groupInfoCacheTTL > 0 && len(databaseGroups) > 0 && versions != nil {
+		if err := ra.groupInfoCache.SetGroupInfos(ctx, databaseGroups, ra.groupInfoCacheTTL, versions); err != nil {
+			if errors.Is(err, permission.ErrVersionChanged) {
+				// 只重读一次，不再回填，避免单群版本变化使整批群资料消失。
+				fresh, readErr := ra.groupRepository.ListGroupsByIDs(ctx, missIDs)
+				if readErr != nil {
+					return nil, readErr
+				}
+				for _, id := range missIDs {
+					delete(groupByID, id)
+				}
+				for _, group := range fresh {
+					groupByID[group.GroupID] = group
+				}
+			} else {
+				log.Printf("批量回填群聊基础信息缓存失败：group_count=%d error=%v", len(databaseGroups), err)
+			}
 		}
 	}
 
@@ -243,40 +297,71 @@ func (ra *GroupApplication) GetGroupInfo(ctx context.Context, groupID string) (*
 		}
 	}
 
-	group, err := ra.groupRepository.FindGroupByGroupID(ctx, groupID)
-	if err != nil {
-		return nil, err
-	}
-	if group == nil {
-		return nil, domaingroup.ErrGroupNotFound
-	}
-	ra.cacheGroupInfo(ctx, group)
-	return group, nil
+	return ra.LoadGroupInfo(ctx, groupID)
 }
 
-func (ra *GroupApplication) cacheGroupInfo(ctx context.Context, group *domaingroup.Group) {
-	if ra == nil || ra.groupInfoCache == nil || group == nil || ra.groupInfoCacheTTL <= 0 {
-		return
-	}
-	if err := ra.groupInfoCache.SetGroupInfo(ctx, group, ra.groupInfoCacheTTL); err != nil {
-		log.Printf("写入群聊基础信息缓存失败：group=%s error=%v", group.GroupID, err)
+// LoadGroupInfo 供单查和 Pipeline 未命中时共用，按群合并并发回源。
+func (ra *GroupApplication) LoadGroupInfo(ctx context.Context, groupID string) (*domaingroup.Group, error) {
+	result := ra.infoLoads.DoChan(groupID, func() (any, error) {
+		var version string
+		if ra.groupInfoCache != nil {
+			v, e := ra.groupInfoCache.InfoVersion(ctx, groupID)
+			if e == nil {
+				version = v
+			}
+		}
+		group, err := ra.groupRepository.FindGroupByGroupID(ctx, groupID)
+		if err != nil {
+			return nil, err
+		}
+		if group == nil {
+			return nil, domaingroup.ErrGroupNotFound
+		}
+		if version != "" && ra.groupInfoCacheTTL > 0 {
+			if err := ra.groupInfoCache.SetGroupInfo(ctx, group, ra.groupInfoCacheTTL, version); err != nil {
+				if errors.Is(err, permission.ErrVersionChanged) {
+					return nil, err
+				}
+				log.Printf("群信息回填失败 group=%s err=%v", groupID, err)
+			}
+		}
+		return group, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-result:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*domaingroup.Group), nil
 	}
 }
 
-func (ra *GroupApplication) invalidateGroupInfo(ctx context.Context, groupID string) {
-	if ra == nil || ra.groupInfoCache == nil || groupID == "" {
+func (ra *GroupApplication) invalidateGroupInfo(ctx context.Context, id string) {
+	if ra.groupInfoCache == nil {
 		return
 	}
-	if err := ra.groupInfoCache.DeleteGroupInfo(ctx, groupID); err != nil {
-		log.Printf("删除群聊基础信息缓存失败：group=%s error=%v", groupID, err)
-	}
+	permission.Invalidate(ctx, "group", func(c context.Context) error { return ra.groupInfoCache.DeleteGroupInfo(c, id) }, "group", id)
 }
 
-func (ra *GroupApplication) invalidateGroupMember(ctx context.Context, groupID, userID string) {
-	if ra == nil || ra.groupMemberCache == nil || groupID == "" || userID == "" {
+func (ra *GroupApplication) invalidateGroupMember(ctx context.Context, id, user string) {
+	if ra.groupMemberCache == nil {
+		ra.invalidateGroupInfo(ctx, id)
 		return
 	}
-	if err := ra.groupMemberCache.DeleteMember(ctx, groupID, userID); err != nil {
-		log.Printf("删除群聊成员缓存失败：group=%s user=%s error=%v", groupID, userID, err)
+	permission.Invalidate(ctx, "membership", func(c context.Context) error { return ra.groupMemberCache.InvalidateMembership(c, id, user) }, "group", id, "user", user)
+}
+
+// MySQL 行锁在 Commit 后释放。让同群的提交与本机索引变更按同一顺序执行，
+// 防止晚到的 Join 回调撤销后提交的踢人/解散。Redis 清理在锁外执行。
+func (ra *GroupApplication) changeMembership(ctx context.Context, id string, write func(any) error, afterCommit func()) error {
+	lock := &ra.membershipLocks[crc32.ChecksumIEEE([]byte(id))%uint32(len(ra.membershipLocks))]
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ra.txManager.WithinTransaction(ctx, write); err != nil {
+		return err
 	}
+	afterCommit()
+	return nil
 }
