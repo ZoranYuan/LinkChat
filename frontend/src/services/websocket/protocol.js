@@ -6,7 +6,7 @@ package im.ws;
 message WsFrame { string op = 1; bytes data = 2; }
 message EventBatch { repeated WsFrame frames = 1; string batch_id = 2; }
 message EventBatchAck { string batch_id = 1; }
-message MessageReadRequest { string message_id = 1; }
+message MessageReadRequest { string conversation_id = 1; int64 last_read_seq = 2; }
 message GroupEnterRequest { string group_id = 1; }
 message ConnectionVisibilityRequest { optional bool hidden = 1; }
 message MessageSendRequest {
@@ -22,6 +22,7 @@ message MessageSendAck {
 }
 message GroupMessageNotice { string conversation_id = 1; reserved 2; reserved "message_id"; int64 seq = 3; }
 message MessageReadNotice { string user_id = 1; string conversation_id = 2; int64 last_read_seq = 3; int32 conv_type = 4; string avatar = 6; }
+message ConversationCreated { string conversation_id = 1; }
 message FriendRequestNotice { string request_id = 1; string applicant_user_id = 2; string peer_user_id = 3; string message = 4; int64 apply_time = 5; }
 message ErrorNotice { string request_op = 1; string code = 2; string message = 3; }
 message MessagePush {
@@ -45,6 +46,7 @@ const types = {
   messageReadRequest: root.lookupType("im.ws.MessageReadRequest"),
   groupEnterRequest: root.lookupType("im.ws.GroupEnterRequest"),
   messageReadNotice: root.lookupType("im.ws.MessageReadNotice"),
+  conversationCreated: root.lookupType("im.ws.ConversationCreated"),
   friendRequestNotice: root.lookupType("im.ws.FriendRequestNotice"),
   errorNotice: root.lookupType("im.ws.ErrorNotice"),
 };

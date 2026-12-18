@@ -161,7 +161,7 @@ export const queryMessagesByCursor = async ({ conversationId, cursor = 0, limit 
   });
 };
 
-/** 删除指定会话的本地消息，并在同一事务中重置同步边界。 */
+/** 删除指定会话的本地消息，保留同步水位避免后续刷新或发消息重新补拉旧历史。 */
 export const deleteMessagesByConversation = async (userId, conversationId) => {
   if (!userId || !conversationId) return;
 
@@ -184,8 +184,14 @@ export const deleteMessagesByConversation = async (userId, conversationId) => {
     conversationRequest.onsuccess = () => {
       const conversation = conversationRequest.result;
       if (!conversation) return;
-      conversation.lastContinuousSeq = 0;
-      conversationStore.put(conversation);
+      const preservedSeq = Math.max(
+        Number(conversation.lastContinuousSeq) || 0,
+        Number(conversation.latestSeq) || 0,
+      );
+      if (preservedSeq !== (Number(conversation.lastContinuousSeq) || 0)) {
+        conversation.lastContinuousSeq = preservedSeq;
+        conversationStore.put(conversation);
+      }
     };
     conversationRequest.onerror = () => reject(conversationRequest.error);
     transaction.oncomplete = () => {

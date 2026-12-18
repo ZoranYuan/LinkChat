@@ -6,6 +6,7 @@ const payloadTypes = {
   "ws:message_send_ack": "messageSendAck",
   "ws:message_read_notice": "messageReadNotice",
   "ws:group_message_notice": "groupMessageNotice",
+  "ws:conversation_created": "conversationCreated",
   "ws:friend_request_notice": "friendRequestNotice",
   "ws:error_notice": "errorNotice",
 };
@@ -102,6 +103,8 @@ export function createWsClient(callbacks = {}) {
         return callbacks.onMessageReadNotice(payload);
       case "ws:group_message_notice":
         return callbacks.onGroupMessageNotice(payload);
+      case "ws:conversation_created":
+        return callbacks.onConversationCreated(payload);
       case "ws:friend_request_notice":
         return callbacks.onFriendRequestNotice(payload);
       case "ws:error_notice":

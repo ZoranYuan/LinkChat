@@ -1,8 +1,9 @@
 <script setup>
-import { LoaderCircle, Plus, Search, Users } from "@lucide/vue";
-import { computed, ref } from "vue";
+import { LoaderCircle, Plus, Search } from "@lucide/vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ConversationType } from "../../constants/conversation.js";
 import { messageTypeLabel } from "../../constants/message.js";
+import AppAvatar from "./AppAvatar.vue";
 
 const props = defineProps({
   conversations: { type: Array, default: () => [] },
@@ -14,11 +15,33 @@ const props = defineProps({
 defineEmits(["select", "create-group", "retry"]);
 
 const query = ref("");
+const filterTab = ref("all");
+const searchField = ref(null);
+
+const filterTabs = [
+  ["all", "全部"],
+  ["unread", "未读"],
+  ["group", "群聊"],
+];
+
+const handleShortcut = (event) => {
+  if (
+    (event.metaKey || event.ctrlKey) &&
+    event.key.toLowerCase() === "k" &&
+    searchField.value?.offsetWidth
+  ) {
+    event.preventDefault();
+    searchField.value.focus();
+  }
+};
+
+onMounted(() => window.addEventListener("keydown", handleShortcut));
+onBeforeUnmount(() => window.removeEventListener("keydown", handleShortcut));
+
 const conversationDisplayName = (conversation) => conversation.displayName || "未命名会话";
 const conversationPreview = (conversation) => {
   const lastMessage = conversation.lastMessage;
   if (!lastMessage) return "暂无消息";
-
   return messageTypeLabel(lastMessage.cType) || lastMessage.content || "暂无消息";
 };
 const conversationTime = (conversation) => {
@@ -29,139 +52,318 @@ const conversationTime = (conversation) => {
     hour12: false,
   });
 };
+
 const filtered = computed(() => {
   const keyword = query.value.trim().toLowerCase();
-  return props.conversations.filter(
-    (item) =>
-      !keyword ||
+  return props.conversations.filter((item) => {
+    if (filterTab.value === "unread" && !(Number(item.unread) > 0)) return false;
+    if (filterTab.value === "group" && Number(item.convType) !== ConversationType.GROUP) {
+      return false;
+    }
+    if (!keyword) return true;
+    return (
       conversationDisplayName(item).toLowerCase().includes(keyword) ||
-      conversationPreview(item).toLowerCase().includes(keyword),
-  );
+      conversationPreview(item).toLowerCase().includes(keyword)
+    );
+  });
 });
 </script>
 
 <template>
-  <section class="flex h-full min-w-0 flex-col bg-[var(--im-surface)] text-sm">
-    <header class="flex items-center justify-between px-5 pb-4 pt-6">
-      <div>
-        <p class="mb-1 text-[var(--im-fs-10)] font-bold tracking-[0.16em] text-[var(--im-primary)]">LinkChat</p>
-        <h1 class="m-0 text-[var(--im-fs-20)] font-bold tracking-[-0.03em] text-[var(--im-text)]">消息</h1>
-      </div>
-      <div class="flex items-center gap-1.5">
-        <button
-          class="grid size-9 place-items-center rounded-[9px] border border-transparent bg-transparent text-[var(--im-text-muted)] transition-[background,color,border-color] duration-150 hover:border-[var(--im-border)] hover:bg-[var(--im-primary-softer)] hover:text-[var(--im-primary)]"
-          type="button"
-          title="新建群聊"
-          @click="$emit('create-group')"
-        >
-          <Plus :size="19" />
-        </button>
-      </div>
-    </header>
-
-    <label
-      class="mx-4 flex min-h-10 items-center gap-2 rounded-[10px] border border-transparent bg-[var(--im-surface-muted)] px-3 text-[var(--im-text-faint)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--im-primary-border)] focus-within:ring-4 focus-within:ring-[var(--im-shadow-focus)]"
-    >
-      <Search :size="17" />
-      <input
-        v-model="query"
-        type="search"
-        placeholder="搜索会话或消息"
-        class="min-w-0 flex-1 border-0 bg-transparent text-sm text-[var(--im-text)] outline-0 placeholder:text-[var(--im-text-faint)]"
-      />
-      <kbd class="rounded border border-[var(--im-border)] bg-[var(--im-surface)] px-1.5 py-0.5 text-[var(--im-fs-10)] text-[var(--im-text-faint)]"
-        >⌘ K</kbd
-      >
-    </label>
-
-    <div
-      v-if="connection === 'connecting' || connection === 'disconnected'"
-      class="mx-4 mt-2 flex min-h-9 items-center justify-between gap-3 rounded-lg border border-[var(--im-danger-soft)] bg-[var(--im-danger-soft)] px-3 text-[var(--im-fs-11)] text-[var(--im-danger)]"
-      role="status"
-    >
-      <span>{{ connection === "connecting" ? "正在连接服务器…" : "无法连接服务器" }}</span>
+  <section class="tg-list">
+    <div class="tg-search-bar">
+      <label class="tg-search-input">
+        <Search :size="15" :stroke-width="1.8" />
+        <input
+          ref="searchField"
+          v-model="query"
+          type="search"
+          placeholder="搜索"
+          aria-label="搜索聊天"
+        />
+      </label>
       <button
-        v-if="connection === 'disconnected'"
-        class="shrink-0 bg-transparent font-semibold text-[var(--im-danger)] hover:text-[var(--im-text)]"
         type="button"
-        @click="$emit('retry')"
-      >重试</button>
+        class="tg-add-btn"
+        title="新建或加入群聊"
+        aria-label="新建或加入群聊"
+        @click="$emit('create-group')"
+      >
+        <Plus :size="19" :stroke-width="1.8" />
+      </button>
     </div>
 
-    <div class="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-4">
-      <div
-        v-if="loading"
-        class="flex min-h-32 flex-col items-center justify-center gap-2 text-xs text-[var(--im-text-muted)]"
-      >
-        <LoaderCircle class="animate-spin" :size="20" /><span>正在同步会话</span>
-      </div>
-      <div
-        v-else-if="filtered.length === 0"
-        class="flex min-h-32 flex-col items-center justify-center gap-1 text-center text-xs text-[var(--im-text-muted)]"
-      >
-        <span>没有匹配的会话</span
-        ><small class="text-[var(--im-fs-11)] text-[var(--im-text-faint)]">尝试更换搜索关键词</small>
-      </div>
+    <div class="tg-tabs" role="tablist" aria-label="会话分类">
       <button
-        v-for="conversation in filtered"
-        v-else
-        :key="conversation.conversationId"
-        :class="
-          conversation.conversationId === activeId
-            ? 'border-[var(--im-primary-border)] bg-[var(--im-primary-soft)] shadow-[var(--im-shadow-md)]'
-            : 'border-transparent hover:bg-[var(--im-surface-subtle)]'
-        "
-        class="group flex w-full items-center gap-3 rounded-xl border px-3 py-3 text-left transition-[background,border-color,box-shadow,transform] duration-150 hover:-translate-y-px"
+        v-for="[id, label] in filterTabs"
+        :key="id"
         type="button"
-        @click="$emit('select', conversation.conversationId)"
+        role="tab"
+        :aria-selected="filterTab === id"
+        :class="{ active: filterTab === id }"
+        @click="filterTab = id"
       >
-        <span
-          :class="
-            Number(conversation.convType) === ConversationType.GROUP
-              ? 'bg-[var(--im-primary)]'
-              : 'bg-[var(--im-primary-tint)]'
-          "
-          class="relative grid size-11 flex-none place-items-center overflow-visible rounded-xl text-sm font-bold text-white"
-        >
-          <img
-            v-if="conversation.avatar"
-            class="size-full rounded-xl object-cover"
-            :src="conversation.avatar"
-            :alt="conversationDisplayName(conversation)"
-          />
-          <Users
-            v-else-if="Number(conversation.convType) === ConversationType.GROUP"
-            :size="19"
-          />
-          <span v-else>{{ conversationDisplayName(conversation).slice(0, 1) }}</span>
-        </span>
-        <span class="min-w-0 flex-1">
-          <span class="flex items-center justify-between gap-2">
-            <strong class="truncate text-[var(--im-fs-12)] font-semibold text-[var(--im-text)]">{{
-              conversationDisplayName(conversation)
-            }}</strong>
-            <time class="flex-none text-[var(--im-fs-10)] text-[var(--im-text-faint)]">{{
-              conversationTime(conversation)
-            }}</time>
+        <span>{{ label }}</span>
+      </button>
+    </div>
+
+    <p v-if="['connecting', 'disconnected'].includes(connection)" class="tg-conn" role="status">
+      <span>{{ connection === "connecting" ? "正在连接…" : "连接已断开" }}</span>
+      <button v-if="connection === 'disconnected'" type="button" @click="$emit('retry')">
+        重试
+      </button>
+    </p>
+
+    <div class="tg-rows">
+      <p v-if="loading" class="tg-empty">
+        <LoaderCircle class="inline animate-spin" :size="15" /> 正在同步会话
+      </p>
+      <p v-else-if="!filtered.length" class="tg-empty">
+        {{ query.trim() || filterTab !== "all" ? "没有匹配的聊天" : "暂无聊天" }}
+      </p>
+      <button
+        v-for="c in filtered"
+        v-else
+        :key="c.conversationId"
+        type="button"
+        class="tg-row"
+        :aria-pressed="c.conversationId === activeId"
+        @click="$emit('select', c.conversationId)"
+      >
+        <AppAvatar
+          :size="46"
+          :uid="c.group?.groupId || c.peerUser?.userId || c.targetId || c.conversationId"
+          :src="c.avatar"
+          :name="conversationDisplayName(c)"
+          :group="Number(c.convType) === ConversationType.GROUP"
+        />
+        <span class="tg-row-body">
+          <span class="tg-row-line">
+            <strong class="truncate">{{ conversationDisplayName(c) }}</strong>
+            <time>{{ conversationTime(c) }}</time>
           </span>
-          <span class="mt-1 flex items-center justify-between gap-2">
-            <span
-              :class="
-                conversation.conversationId === activeId ? 'text-[var(--im-primary-tint)]' : 'text-[var(--im-text-muted)]'
-              "
-              class="truncate text-[var(--im-fs-10)]"
-              >{{ conversationPreview(conversation) }}</span
-            >
-            <span class="flex flex-none items-center gap-1 text-[var(--im-text-faint)]">
-              <b
-                v-if="conversation.unread"
-                class="grid min-w-5 place-items-center rounded-full bg-[var(--im-primary)] px-1 text-[var(--im-fs-10)] font-semibold text-white"
-                >{{ conversation.unread > 99 ? "99+" : conversation.unread }}</b
-              >
-            </span>
+          <span class="tg-row-line">
+            <span class="tg-preview truncate">{{ conversationPreview(c) }}</span>
+            <b v-if="c.unread" class="tg-unread">{{ c.unread > 99 ? "99+" : c.unread }}</b>
           </span>
         </span>
       </button>
     </div>
   </section>
 </template>
+
+<style scoped>
+.tg-list {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--tg-surface);
+}
+
+.tg-search-bar {
+  flex: none;
+  height: var(--tg-header-h);
+  padding: 0 10px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tg-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 17px;
+  background: var(--tg-surface-alt);
+  border: 1.5px solid transparent;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--tg-text-secondary);
+}
+
+.tg-search-input:focus-within {
+  background: var(--tg-surface);
+  border-color: var(--tg-blue);
+}
+
+.tg-search-input input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--tg-text);
+  font-size: var(--im-fs-14);
+}
+
+.tg-search-input input::placeholder {
+  color: var(--tg-text-muted);
+}
+
+.tg-add-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--tg-text-secondary);
+}
+
+.tg-add-btn:hover {
+  background: var(--tg-surface-hover);
+  color: var(--tg-text);
+}
+
+.tg-tabs {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--tg-border);
+}
+
+.tg-tabs button {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--im-fs-13);
+  font-weight: 500;
+  color: var(--tg-text-secondary);
+}
+
+.tg-tabs button:hover {
+  background: var(--tg-surface-hover);
+  border-radius: 6px 6px 0 0;
+}
+
+.tg-tabs button.active {
+  color: var(--tg-blue);
+}
+
+.tg-tabs button.active::after {
+  content: "";
+  position: absolute;
+  left: 16%;
+  right: 16%;
+  bottom: 0;
+  height: 2.5px;
+  border-radius: 2px 2px 0 0;
+  background: var(--tg-blue);
+}
+
+.tg-conn {
+  padding: 6px 12px;
+  background: var(--tg-blue-soft);
+  color: var(--tg-blue);
+  font-size: var(--im-fs-12);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.tg-conn button {
+  font-weight: 600;
+  color: var(--tg-blue);
+}
+
+.tg-rows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.tg-row {
+  width: 100%;
+  height: 62px;
+  padding: 0 9px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+}
+
+.tg-row:hover {
+  background: var(--tg-surface-hover);
+}
+
+.tg-row[aria-pressed="true"] {
+  background: var(--tg-blue);
+}
+
+.tg-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tg-row-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+strong {
+  font-size: var(--im-fs-14);
+  font-weight: 500;
+  color: var(--tg-text);
+}
+
+time {
+  flex: none;
+  font-size: var(--im-fs-11);
+  color: var(--tg-text-muted);
+}
+
+.tg-preview {
+  font-size: var(--im-fs-13);
+  color: var(--tg-text-secondary);
+}
+
+.tg-unread {
+  flex: none;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--tg-blue);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+}
+
+.tg-row[aria-pressed="true"] strong,
+.tg-row[aria-pressed="true"] .tg-preview,
+.tg-row[aria-pressed="true"] time {
+  color: #ffffff;
+}
+
+.tg-row[aria-pressed="true"] .tg-preview,
+.tg-row[aria-pressed="true"] time {
+  opacity: 0.88;
+}
+
+.tg-row[aria-pressed="true"] .tg-unread {
+  background: #ffffff;
+  color: var(--tg-blue);
+}
+
+.tg-empty {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: var(--im-fs-13);
+  color: var(--tg-text-secondary);
+}
+</style>

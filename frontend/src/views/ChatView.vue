@@ -1,20 +1,22 @@
 <script setup>
-import { LoaderCircle, MessageCircle, Plus, UserRound, Users, X } from "@lucide/vue";
+import { LoaderCircle, MessageCircle, Plus, UserRound, Users } from "@lucide/vue";
 import { storeToRefs } from "pinia";
-import { onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { findUserByPhoneOrUsername, getGroupInviteCode } from "../services/http/api.js";
 import AppRail from "../components/chat/AppRail.vue";
 import ChatPanel from "../components/chat/ChatPanel.vue";
-import GroupAssistantPanel from "../components/chat/GroupAssistantPanel.vue";
 import ContactsPanel from "../components/chat/ContactsPanel.vue";
 import ConversationDetails from "../components/chat/ConversationDetails.vue";
 import ConversationList from "../components/chat/ConversationList.vue";
+import FriendNoticeBadge from "../components/chat/FriendNoticeBadge.vue";
+import GroupAssistantPanel from "../components/chat/GroupAssistantPanel.vue";
 import ProfilePanel from "../components/chat/ProfilePanel.vue";
+import BaseModal from "../components/common/BaseModal.vue";
 import ConfirmDialog from "../components/common/ConfirmDialog.vue";
-import { ConversationType } from "../constants/conversation.js";
 import { useResponsive } from "../composables/useResponsive.js";
+import { ConversationType } from "../constants/conversation.js";
 import { useChatStore } from "../modules/chat/chatStore.js";
+import { findUserByPhoneOrUsername, getGroupInviteCode } from "../services/http/api.js";
 import { messageTips } from "../utils/messageTips.js";
 
 const router = useRouter();
@@ -31,8 +33,12 @@ const {
   sendAttachment,
   retryMessage,
   sendMessageRead,
+  flushMessageRead,
   clearConversation,
   handleFriendRequest,
+  fetchPendingRequests,
+  refreshFriends,
+  deleteFriend,
   addFriendRequest,
   startConversation,
   createGroup,
@@ -69,7 +75,69 @@ const initialize = async () => {
   }
 };
 
+const requests = ref([]);
+const requestsLoading = ref(false);
+const requestsError = ref("");
+const processingRequest = ref("");
+let requestLoad = 0;
+
+const reloadRequests = async () => {
+  const load = ++requestLoad;
+  requestsLoading.value = true;
+  requestsError.value = "";
+  try {
+    const rows = await fetchPendingRequests();
+    if (load === requestLoad && activeSection.value === "contacts") requests.value = rows;
+  } catch (error) {
+    if (load === requestLoad) {
+      requests.value = [];
+      requestsError.value = error.message || "申请列表加载失败";
+    }
+  } finally {
+    if (load === requestLoad) requestsLoading.value = false;
+  }
+};
+
+watch(activeSection, (section) => {
+  if (section !== "contacts") {
+    requestLoad++;
+    requests.value = [];
+    requestsError.value = "";
+    requestsLoading.value = false;
+  }
+});
+
+const deleteTarget = ref(null);
+const deleting = ref(false);
+const confirmDelete = async () => {
+  if (deleting.value || !deleteTarget.value) return;
+  deleting.value = true;
+  const target = deleteTarget.value;
+  const wasActive =
+    Number(activeConversation.value?.convType) === ConversationType.PRIVATE_CHAT &&
+    activeConversation.value?.targetId === target.id;
+  try {
+    const refreshed = await deleteFriend(target.id);
+    deleteTarget.value = null;
+    if (wasActive && !activeConversation.value) {
+      groupSidePanel.value = "";
+      mobileChatOpen.value = false;
+    }
+    if (refreshed) messageTips.success("已删除好友");
+    else messageTips.warning("好友已删除，列表刷新失败，请稍后刷新");
+  } catch (error) {
+    messageTips.error(error.message);
+  } finally {
+    deleting.value = false;
+  }
+};
+
 const chooseSection = (section) => {
+  if (section === "contacts") {
+    state.friendNoticeCount = 0;
+    void reloadRequests();
+    void refreshFriends().catch((error) => messageTips.error(error.message));
+  }
   activeSection.value = section;
   mobileChatOpen.value = false;
   groupSidePanel.value = "";
@@ -81,7 +149,6 @@ const chooseConversation = async (id) => {
   try {
     await selectConversation(id);
     groupSidePanel.value = "";
-    sendMessageRead();
   } catch (error) {
     messageTips.error({ title: "消息加载失败", message: error.message });
   }
@@ -123,11 +190,16 @@ const handleContact = async (contact) => {
 };
 
 const handleRequest = async (request, accepted) => {
+  if (processingRequest.value || requestsLoading.value) return;
+  processingRequest.value = request.requestId;
   try {
-    await handleFriendRequest(request, accepted);
+    await handleFriendRequest(request.requestId, accepted);
     messageTips.success(accepted ? "已同意好友申请" : "已拒绝好友申请");
   } catch (error) {
     messageTips.error(error.message);
+  } finally {
+    await reloadRequests();
+    processingRequest.value = "";
   }
 };
 
@@ -135,11 +207,16 @@ const handleAddFriend = async (form) => {
   try {
     const user = await findUserByPhoneOrUsername(form.keyword);
     if (!user?.userId) throw new Error("未找到该用户");
-    await addFriendRequest({
+    const result = await addFriendRequest({
       peerUserId: user.userId,
       message: form.message,
     });
-    messageTips.success("好友申请已发送");
+    if (Number(result?.status) === 2) {
+      await Promise.all([reloadRequests(), loadWorkspace()]);
+      messageTips.success("已成为好友");
+    } else {
+      messageTips.success("好友申请已发送");
+    }
     return true;
   } catch (error) {
     messageTips.error(error.message);
@@ -163,6 +240,7 @@ const initializeGroupConversation = async (group) => {
 };
 
 const submitGroup = async () => {
+  if (groupSubmitting.value) return;
   groupSubmitting.value = true;
   try {
     if (groupMode.value === "create") {
@@ -195,18 +273,17 @@ const confirmClear = async () => {
 };
 
 const handleLogout = () => {
-  // logout 立即发请求 + 清本地状态（不等待后端响应与 IndexedDB 清库），随后马上跳转
   logout();
   messageTips.success("已退出登录");
   void router.replace("/login");
 };
 
 const openDetails = () => {
-  groupSidePanel.value = "details";
+  groupSidePanel.value = groupSidePanel.value === "details" ? "" : "details";
 };
 
 const openGroupAssistant = () => {
-  groupSidePanel.value = "assistant";
+  groupSidePanel.value = groupSidePanel.value === "assistant" ? "" : "assistant";
 };
 
 const closeGroupSidePanel = () => {
@@ -244,207 +321,604 @@ watch(isMobile, (mobile) => {
   if (mobile && groupSidePanel.value === "details") closeGroupSidePanel();
 });
 
-onMounted(initialize);
+const chatVisible = computed(() =>
+  activeSection.value === "conversations" && (!isMobile.value || mobileChatOpen.value),
+);
+const chatPanel = ref(null);
+
+function canMarkConversationRead(conversationId) {
+  return !!conversationId && chatVisible.value &&
+    state.activeConversationId === conversationId &&
+    !state.historyLoading && !document.hidden && document.hasFocus() &&
+    chatPanel.value?.atBottom(conversationId);
+}
+
+function checkRead() {
+  const id = state.activeConversationId;
+  if (!canMarkConversationRead(id)) return;
+  // 未确认的本地消息可能排在正式消息的后面。
+  const last = activeMessages.value.findLast((message) => Number(message.seq) > 0);
+  if (last) sendMessageRead(id, last.seq);
+}
+
+watch(chatVisible, (visible) => {
+  if (!visible) flushMessageRead(state.activeConversationId);
+}, { flush: "sync" });
+
+onMounted(() => {
+  window.addEventListener("focus", checkRead);
+  document.addEventListener("visibilitychange", checkRead);
+  initialize();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("focus", checkRead);
+  document.removeEventListener("visibilitychange", checkRead);
+  flushMessageRead(state.activeConversationId);
+});
 </script>
 
 <template>
-  <main
-    class="flex h-dvh min-h-0 w-full gap-3 overflow-hidden bg-[radial-gradient(circle_at_top_left,rgba(126,93,255,0.08),transparent_34%),var(--im-page)] p-3 text-sm max-[767px]:block max-[767px]:p-0">
-    <AppRail :active-section="activeSection" :current-user="state.currentUser"
-      @select="chooseSection" @logout="handleLogout" />
+  <main class="app-shell">
+    <AppRail
+      :unread="state.conversations.reduce((sum, c) => sum + Number(c.unread || 0), 0)"
+      :friend-notice-count="state.friendNoticeCount"
+      :active-section="activeSection"
+      :current-user="state.currentUser"
+      @select="chooseSection"
+      @logout="handleLogout"
+    />
 
-    <section
-      class="im-workspace relative min-h-0 min-w-0 w-full h-full flex-1 overflow-hidden rounded-2xl border border-[var(--im-border-strong)] bg-[var(--im-surface)] shadow-[var(--im-shadow-sm)]">
-      <aside :class="[
-        'directory-shell relative min-w-0 overflow-hidden border-r border-[var(--im-border)] bg-[var(--im-surface-subtle)]',
-        { 'mobile-hidden': mobileChatOpen },
-      ]">
-        <ConversationList v-if="activeSection === 'conversations'" :conversations="state.conversations"
-          :active-id="state.activeConversationId" :loading="state.loading" :connection="state.connection"
-          @select="chooseConversation" @retry="retryConnection" @create-group="groupDialogOpen = true" />
-        <ContactsPanel v-else-if="activeSection === 'contacts'" :contacts="state.contacts"
-          :requests="state.friendRequests" @open-chat="handleContact" @handle-request="handleRequest"
-          :on-add-friend="handleAddFriend" />
-        <ProfilePanel v-else :current-user="state.currentUser" :save-profile="updateProfile" @logout="handleLogout" />
-        <div v-if="loadError"
-          class="absolute inset-x-3 top-3 z-10 grid gap-1 rounded-xl border border-[var(--im-danger)] bg-[var(--im-danger-soft)] p-3 text-[var(--im-fs-11)] text-[var(--im-danger)]">
-          <strong>暂时无法同步数据</strong><span>{{ loadError }}</span><button
-            class="w-fit bg-transparent font-semibold text-[var(--im-primary)]" type="button" @click="initialize">
-            重新加载
-          </button>
+    <section class="workspace">
+      <aside
+        v-if="activeSection === 'conversations'"
+        class="list-column"
+        :class="{ 'mobile-hidden': mobileChatOpen }"
+      >
+        <ConversationList
+          :conversations="state.conversations"
+          :active-id="state.activeConversationId"
+          :loading="state.loading"
+          :connection="state.connection"
+          @select="chooseConversation"
+          @retry="retryConnection"
+          @create-group="groupDialogOpen = true"
+        />
+        <div v-if="loadError" class="load-error">
+          <strong>暂时无法同步数据</strong>
+          <span>{{ loadError }}</span>
+          <button type="button" @click="initialize">重新加载</button>
         </div>
       </aside>
 
-      <div class="conversation-stage">
-        <ChatPanel :visible="!isMobile || mobileChatOpen" :conversation="activeConversation" :messages="activeMessages"
-          :share-loading="inviteLoading"
-          :current-user="state.currentUser" :connection="state.connection" :loading="state.historyLoading"
-          :has-more="state.historyHasMore[state.activeConversationId]" :mobile="isMobile" @back="mobileChatOpen = false"
-          @details="openDetails" @share-group="createGroupInvite" @send="handleSend" @attachment="handleAttachment" @retry-message="handleRetryMessage"
-          @assistant="openGroupAssistant"
-          @pause-upload="pauseUpload" @resume-upload="resumeUpload" @cancel-upload="cancelUpload"
-          @load-older="loadOlderMessages" />
+      <ContactsPanel
+        v-if="activeSection === 'contacts'"
+        :contacts="state.contacts"
+        :requests="requests"
+        :loading="requestsLoading"
+        :load-error="requestsError"
+        :processing="processingRequest"
+        :on-add-friend="handleAddFriend"
+        @reload="reloadRequests"
+        @delete-friend="deleteTarget = $event"
+        @open-chat="handleContact"
+        @handle-request="handleRequest"
+      />
 
-        <div v-if="groupSidePanel && isMobile" class="fixed inset-0 z-44 bg-slate-900/30" @click="closeGroupSidePanel"></div>
-        <Transition name="group-side-panel">
-          <div v-if="groupSidePanel" class="group-side-panel-shell">
-            <Transition name="group-side-panel-content" mode="out-in">
-              <ConversationDetails
-                v-if="groupSidePanel === 'details'"
-                key="group-details"
-                :conversation="activeConversation"
-                @close="closeGroupSidePanel"
-                @clear="clearConfirmOpen = true"
-              />
-              <GroupAssistantPanel
-                v-else-if="groupSidePanel === 'assistant' && Number(activeConversation?.convType) === ConversationType.GROUP"
-                key="group-assistant"
-                :conversation="activeConversation"
-                @close="closeGroupSidePanel"
-              />
-            </Transition>
+      <ProfilePanel
+        v-if="activeSection === 'profile'"
+        :current-user="state.currentUser"
+        :save-profile="updateProfile"
+        @logout="handleLogout"
+      />
+
+      <div
+        v-show="chatVisible"
+        class="chat-stage"
+      >
+        <ChatPanel
+          ref="chatPanel"
+          :visible="chatVisible"
+          @check-read="checkRead"
+          :conversation="activeConversation"
+          :messages="activeMessages"
+          :share-loading="inviteLoading"
+          :current-user="state.currentUser"
+          :connection="state.connection"
+          :loading="state.historyLoading"
+          :has-more="state.historyHasMore[state.activeConversationId]"
+          :mobile="isMobile"
+          @back="mobileChatOpen = false"
+          @details="openDetails"
+          @share-group="createGroupInvite"
+          @send="handleSend"
+          @attachment="handleAttachment"
+          @retry-message="handleRetryMessage"
+          @assistant="openGroupAssistant"
+          @pause-upload="pauseUpload"
+          @resume-upload="resumeUpload"
+          @cancel-upload="cancelUpload"
+          @load-older="loadOlderMessages"
+        />
+
+        <div
+          v-if="groupSidePanel && isMobile"
+          class="drawer-backdrop"
+          @click="closeGroupSidePanel"
+        ></div>
+
+        <Transition name="drawer-slide">
+          <div v-if="groupSidePanel" class="side-drawer">
+            <ConversationDetails
+              v-if="groupSidePanel === 'details'"
+              :key="activeConversation?.conversationId"
+              :conversation="activeConversation"
+              @exit="
+                closeGroupSidePanel();
+                mobileChatOpen = false;
+              "
+              @close="closeGroupSidePanel"
+              @clear="clearConfirmOpen = true"
+              @delete-friend="deleteTarget = $event"
+            />
+            <GroupAssistantPanel
+              v-else-if="
+                groupSidePanel === 'assistant' &&
+                Number(activeConversation?.convType) === ConversationType.GROUP
+              "
+              key="group-assistant"
+              :conversation="activeConversation"
+              @close="closeGroupSidePanel"
+            />
           </div>
         </Transition>
       </div>
     </section>
 
-    <nav v-if="!mobileChatOpen"
-      class="fixed bottom-0 left-0 right-0 z-30 flex h-16 items-center justify-around border-t border-[var(--im-border)] bg-[var(--im-surface)]/95 px-5 shadow-[0_-8px_24px_var(--im-shadow-sm)] backdrop-blur min-[768px]:hidden"
-      aria-label="移动端导航">
-      <button :class="activeSection === 'conversations' ? 'text-[var(--im-primary)]' : 'text-[var(--im-text-muted)]'"
-        class="flex flex-col items-center gap-1 bg-transparent text-[var(--im-fs-10)]" type="button"
-        @click="chooseSection('conversations')">
-        <MessageCircle :size="21" /><span>消息</span>
-      </button>
-      <button :class="activeSection === 'contacts' ? 'text-[var(--im-primary)]' : 'text-[var(--im-text-muted)]'"
-        class="flex flex-col items-center gap-1 bg-transparent text-[var(--im-fs-10)]" type="button"
-        @click="chooseSection('contacts')">
-        <Users :size="21" /><span>联系人</span>
+    <nav v-if="!mobileChatOpen" class="mobile-nav" aria-label="移动端导航">
+      <button
+        type="button"
+        :class="{ active: activeSection === 'conversations' }"
+        @click="chooseSection('conversations')"
+      >
+        <MessageCircle :size="20" :stroke-width="1.65" /><span>消息</span>
       </button>
       <button
-        class="grid size-11 -translate-y-3 place-items-center rounded-full bg-gradient-to-br from-[var(--im-primary)] to-[var(--im-primary-hover)] text-white shadow-[var(--im-shadow-md)]"
-        type="button" title="新建群聊" @click="groupDialogOpen = true">
-        <Plus :size="22" />
+        type="button"
+        :class="{ active: activeSection === 'contacts' }"
+        @click="chooseSection('contacts')"
+      >
+        <span class="mobile-icon-wrap">
+          <Users :size="20" :stroke-width="1.65" />
+          <FriendNoticeBadge :count="state.friendNoticeCount" />
+        </span>
+        <span>通讯录</span>
       </button>
-      <button :class="activeSection === 'profile' ? 'text-[var(--im-primary)]' : 'text-[var(--im-text-muted)]'"
-        class="flex flex-col items-center gap-1 bg-transparent text-[var(--im-fs-10)]" type="button"
-        @click="chooseSection('profile')">
-        <UserRound :size="21" /><span>我的</span>
+      <button
+        type="button"
+        class="mobile-fab"
+        title="新建群聊"
+        @click="groupDialogOpen = true"
+      >
+        <Plus :size="20" />
+      </button>
+      <button
+        type="button"
+        :class="{ active: activeSection === 'profile' }"
+        @click="chooseSection('profile')"
+      >
+        <UserRound :size="20" :stroke-width="1.65" /><span>设置</span>
       </button>
     </nav>
 
     <teleport to="body">
-      <Transition name="workspace-loading">
-        <div
-          v-if="state.loading"
-          class="fixed inset-0 z-[90] grid place-items-center bg-[var(--im-page)]/70 backdrop-blur-[3px]"
-          role="status"
-          aria-live="polite"
-        >
-          <div class="flex flex-col items-center gap-3.5 text-[var(--im-text-secondary)]">
-            <span class="grid size-14 place-items-center rounded-2xl bg-[var(--im-surface)] shadow-[var(--im-shadow-md)]">
-              <LoaderCircle class="animate-spin text-[var(--im-primary)]" :size="26" />
-            </span>
-            <span class="text-[var(--im-fs-13)] font-semibold">正在加载会话…</span>
+      <Transition name="fade">
+        <div v-if="state.loading" class="loading-overlay" role="status" aria-live="polite">
+          <div class="loading-box">
+            <LoaderCircle class="animate-spin" :size="24" />
+            <span>正在加载会话…</span>
           </div>
         </div>
       </Transition>
     </teleport>
 
-    <teleport to="body">
-      <div
-        v-if="inviteDialogOpen"
-        class="fixed inset-0 z-[80] grid place-items-center bg-slate-900/35 p-4 backdrop-blur-[2px]"
-        @click.self="inviteDialogOpen = false"
-      >
-        <section
-          class="w-full max-w-[380px] rounded-2xl border border-[var(--im-border)] bg-[var(--im-surface)] p-5 shadow-[0_24px_70px_rgba(32,24,64,0.22)]"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="group-invite-title"
-        >
-          <div class="flex items-start justify-between gap-4">
-            <div>
-              <h2 id="group-invite-title" class="m-0 text-[var(--im-fs-15)] font-bold text-[var(--im-text)]">分享群聊</h2>
-              <p class="mb-0 mt-1 text-[var(--im-fs-11)] text-[var(--im-text-muted)]">将邀请码发送给想邀请的成员</p>
-            </div>
-            <button
-              class="grid size-8 place-items-center rounded-lg bg-transparent text-[var(--im-text-muted)] hover:bg-[var(--im-primary-softer)] hover:text-[var(--im-primary)]"
-              type="button"
-              aria-label="关闭邀请码窗口"
-              @click="inviteDialogOpen = false"
-            >
-              <X :size="18" />
-            </button>
-          </div>
-          <p class="mb-2 mt-5 truncate text-[var(--im-fs-11)] text-[var(--im-text-secondary)]">{{ inviteGroupName }}</p>
-          <div class="flex items-center gap-2 rounded-xl border border-[var(--im-primary-border)] bg-[var(--im-primary-softer)] p-2">
-            <code class="min-w-0 flex-1 truncate px-2 text-[var(--im-fs-17)] font-bold tracking-[0.16em] text-[var(--im-primary-hover)]">{{ inviteCode }}</code>
-            <button
-              class="min-h-9 rounded-lg bg-[var(--im-primary)] px-3 text-[var(--im-fs-11)] font-semibold text-white transition-colors hover:bg-[var(--im-primary-hover)]"
-              type="button"
-              @click="copyGroupInviteCode"
-            >复制邀请码</button>
-          </div>
-        </section>
+    <BaseModal
+      :open="inviteDialogOpen"
+      title="分享群聊"
+      subtitle="将邀请码发送给想邀请的成员"
+      :width="380"
+      @close="inviteDialogOpen = false"
+    >
+      <p class="invite-group-name truncate">{{ inviteGroupName }}</p>
+      <div class="invite-code-box">
+        <code class="truncate">{{ inviteCode }}</code>
+        <button type="button" class="btn-primary" @click="copyGroupInviteCode">复制邀请码</button>
       </div>
-      <div v-if="groupDialogOpen" class="fixed inset-0 z-70 grid place-items-center bg-slate-900/45 px-4.5"
-        @click.self="groupDialogOpen = false">
-        <section
-          class="w-full max-w-110 rounded-2xl border border-[var(--im-border-strong)] bg-[var(--im-surface)] p-5.5 shadow-[0_24px_70px_var(--im-shadow-sm)]">
-          <header class="flex items-start justify-between">
-            <div>
-              <h2 class="m-0 text-[var(--im-fs-19)] font-bold text-[var(--im-text)]">群聊</h2>
-              <p class="mt-1 text-[var(--im-fs-11)] text-[var(--im-text-secondary)]">创建新群聊或使用邀请码加入</p>
-            </div>
-            <button
-              class="grid size-9 place-items-center rounded-lg bg-transparent text-[var(--im-text-muted)] transition-colors hover:bg-[var(--im-primary-soft)] hover:text-[var(--im-primary)]"
-              type="button" title="关闭" @click="groupDialogOpen = false">
-              <X :size="20" />
-            </button>
-          </header>
-          <div class="mt-5.5 grid grid-cols-2 border-b border-[var(--im-border-strong)]">
-            <button :class="groupMode === 'create'
-                ? 'border-[var(--im-primary)] text-[var(--im-primary)] font-semibold'
-                : 'border-transparent text-[var(--im-text-secondary)]'
-              " class="min-h-10 border-b-2 bg-transparent text-xs" type="button" @click="groupMode = 'create'">
-              创建群聊</button><button :class="groupMode === 'join'
-                  ? 'border-[var(--im-primary)] text-[var(--im-primary)] font-semibold'
-                  : 'border-transparent text-[var(--im-text-secondary)]'
-                " class="min-h-10 border-b-2 bg-transparent text-xs" type="button" @click="groupMode = 'join'">
-              邀请码加入
-            </button>
-          </div>
-          <form class="mt-5 grid gap-4" @submit.prevent="submitGroup">
-            <template v-if="groupMode === 'create'">
-              <label class="grid gap-1.5"><span class="text-[var(--im-fs-11)] font-semibold text-[var(--im-text-secondary)]">群聊名称</span><input
-                  v-model.trim="groupForm.groupName" maxlength="32"
-                  class="min-h-10.5 rounded-lg placeholder:text-[var(--im-text-faint)] placeholder:text-[var(--im-fs-13)] border border-[var(--im-border-strong)] px-3 text-xs outline-0 focus:border-[var(--im-primary-tint)] focus:ring-4 focus:ring-[var(--im-shadow-focus)]" /></label>
-              <label class="grid gap-1.5"><span class="text-[var(--im-fs-11)] font-semibold text-[var(--im-text-secondary)]">群聊说明</span>
-                <textarea v-model.trim="groupForm.description" rows="3" maxlength="120" placeholder="简要说明群聊用途"
-                  class="resize-y rounded-lg border border-[var(--im-border-strong)] px-3 py-2.5 placeholder:text-[var(--im-text-faint)] placeholder:text-[var(--im-fs-13)] outline-0 focus:border-[var(--im-primary-tint)] focus:ring-4 focus:ring-[var(--im-shadow-focus)]">
-                </textarea>
-              </label>
-            </template>
-            <label v-else class="grid gap-1.5"><span class="text-[var(--im-fs-11)] font-semibold text-[var(--im-text-secondary)]">邀请码</span><input
-                v-model.trim="groupForm.inviteCode" placeholder="请输入群聊邀请码"
-                class="min-h-10.5 rounded-lg border border-[var(--im-border-strong)] px-3 text-xs placeholder:text-xs outline-0 focus:border-[var(--im-primary-tint)] focus:ring-4 focus:ring-[var(--im-shadow-focus)]" /></label>
-            <div class="mt-1 flex justify-end gap-2">
-              <button
-                class="min-h-10.5 rounded-lg border border-[var(--im-border-strong)] bg-[var(--im-surface)] px-4 text-xs text-[var(--im-text-secondary)] hover:bg-[var(--im-primary-softer)]"
-                type="button" @click="groupDialogOpen = false">
-                取消</button><button
-                class="min-h-10.5 rounded-lg bg-[var(--im-primary)] px-4 text-xs font-semibold text-white transition-colors hover:bg-[var(--im-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-                type="submit" :disabled="groupSubmitting">
-                {{ groupSubmitting ? "处理中..." : groupMode === "create" ? "创建" : "加入" }}
-              </button>
-            </div>
-          </form>
-        </section>
-      </div>
-    </teleport>
+    </BaseModal>
 
-    <ConfirmDialog v-model:open="clearConfirmOpen" title="清空聊天记录" description="仅清除当前浏览器中已加载的消息，不会删除服务端历史记录。"
-      confirm-label="确认清空" @confirm="confirmClear" />
+    <BaseModal
+      :open="groupDialogOpen"
+      title="群聊"
+      subtitle="创建新群聊或使用邀请码加入"
+      :width="420"
+      :busy="groupSubmitting"
+      @close="groupDialogOpen = false"
+    >
+      <div class="modal-tabs">
+        <button
+          type="button"
+          :class="{ active: groupMode === 'create' }"
+          @click="groupMode = 'create'"
+        >
+          创建群聊
+        </button>
+        <button
+          type="button"
+          :class="{ active: groupMode === 'join' }"
+          @click="groupMode = 'join'"
+        >
+          邀请码加入
+        </button>
+      </div>
+
+      <form id="group-modal-form" class="modal-form" @submit.prevent="submitGroup">
+        <template v-if="groupMode === 'create'">
+          <label class="modal-field">
+            <span>群聊名称</span>
+            <input
+              v-model.trim="groupForm.groupName"
+              maxlength="32"
+              placeholder="请输入群聊名称"
+            />
+          </label>
+          <label class="modal-field">
+            <span>群聊说明</span>
+            <textarea
+              v-model.trim="groupForm.description"
+              rows="3"
+              maxlength="120"
+              placeholder="简要说明群聊用途（选填）"
+            ></textarea>
+          </label>
+        </template>
+        <label v-else class="modal-field">
+          <span>邀请码</span>
+          <input v-model.trim="groupForm.inviteCode" placeholder="请输入群聊邀请码" />
+        </label>
+      </form>
+
+      <template #footer>
+        <button
+          type="button"
+          class="btn-secondary"
+          :disabled="groupSubmitting"
+          @click="groupDialogOpen = false"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          form="group-modal-form"
+          class="btn-primary"
+          :disabled="groupSubmitting"
+        >
+          {{ groupSubmitting ? "处理中…" : groupMode === "create" ? "创建" : "加入" }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <ConfirmDialog
+      :open="!!deleteTarget"
+      title="删除好友"
+      confirm-label="删除好友"
+      :description="
+        '确定删除好友「' +
+        (deleteTarget?.name || '') +
+        '」吗？双方将无法继续私聊，历史消息会保留。'
+      "
+      :loading="deleting"
+      @cancel="deleteTarget = null"
+      @confirm="confirmDelete"
+    />
+    <ConfirmDialog
+      v-model:open="clearConfirmOpen"
+      title="清空聊天记录"
+      description="仅清除当前浏览器中已加载的消息，不会删除服务端历史记录。"
+      confirm-label="确认清空"
+      @confirm="confirmClear"
+    />
   </main>
 </template>
+
+<style scoped>
+.app-shell {
+  display: flex;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--tg-surface);
+}
+
+.workspace {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--tg-surface);
+}
+
+.list-column {
+  position: relative;
+  flex: 0 0 300px;
+  width: 300px;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--tg-surface);
+  border-right: 1px solid var(--tg-border);
+}
+
+.load-error {
+  position: absolute;
+  inset: 10px 10px auto;
+  z-index: 10;
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--tg-danger-soft);
+  color: var(--tg-danger);
+  font-size: var(--im-fs-13);
+}
+
+.load-error button {
+  width: fit-content;
+  color: var(--tg-blue);
+  font-weight: 500;
+}
+
+.chat-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  overflow: hidden;
+}
+
+.side-drawer {
+  flex: 0 0 320px;
+  width: 320px;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  overflow: hidden;
+  background: var(--tg-surface);
+  border-left: 1px solid var(--tg-border);
+}
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: rgba(15, 23, 42, 0.28);
+}
+
+.drawer-slide-enter-active,
+.drawer-slide-leave-active {
+  transition:
+    opacity 150ms var(--ease-ui),
+    transform 160ms var(--ease-ui);
+}
+
+.drawer-slide-enter-from,
+.drawer-slide-leave-to {
+  opacity: 0;
+  transform: translateX(12px);
+}
+
+.loading-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  background: rgba(249, 250, 251, 0.72);
+  backdrop-filter: blur(2px);
+}
+
+.loading-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--tg-blue);
+  font-size: var(--im-fs-13);
+}
+
+.loading-box span {
+  color: var(--tg-text-secondary);
+}
+
+.invite-group-name {
+  margin-bottom: 10px;
+  font-size: var(--im-fs-13);
+  color: var(--tg-text-secondary);
+}
+
+.invite-code-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  border-radius: 8px;
+  background: var(--tg-blue-soft);
+}
+
+.invite-code-box code {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--im-fs-16);
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  color: var(--tg-blue);
+}
+
+.modal-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--tg-border);
+  margin-bottom: 14px;
+}
+
+.modal-tabs button {
+  flex: 1;
+  height: 36px;
+  font-size: var(--im-fs-13);
+  font-weight: 500;
+  color: var(--tg-text-secondary);
+  border-bottom: 2px solid transparent;
+}
+
+.modal-tabs button.active {
+  color: var(--tg-blue);
+  border-bottom-color: var(--tg-blue);
+}
+
+.modal-form {
+  display: grid;
+  gap: 14px;
+}
+
+.modal-field {
+  display: grid;
+  gap: 5px;
+}
+
+.modal-field span {
+  font-size: var(--im-fs-12);
+  color: var(--tg-text-secondary);
+}
+
+.modal-field input,
+.modal-field textarea {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--tg-border-strong);
+  background: var(--tg-surface);
+  color: var(--tg-text);
+  font-size: var(--im-fs-14);
+  outline: none;
+}
+
+.modal-field input {
+  height: 38px;
+  padding: 0 12px;
+}
+
+.modal-field textarea {
+  padding: 8px 12px;
+  resize: vertical;
+}
+
+.modal-field input:focus,
+.modal-field textarea:focus {
+  border-color: var(--tg-blue);
+}
+
+.btn-primary,
+.btn-secondary {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 6px;
+  font-size: var(--im-fs-14);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.btn-primary {
+  background: var(--tg-blue);
+  color: #ffffff;
+}
+
+.btn-primary:hover:enabled {
+  background: var(--tg-blue-hover);
+}
+
+.btn-secondary {
+  color: var(--tg-text-secondary);
+}
+
+.btn-secondary:hover {
+  background: var(--tg-surface-hover);
+  color: var(--tg-text);
+}
+
+.mobile-nav {
+  display: none;
+}
+
+@media (max-width: 1150px) {
+  .side-drawer {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 45;
+  }
+}
+
+@media (max-width: 767px) {
+  .workspace {
+    display: block;
+    padding-bottom: 62px;
+  }
+  .list-column {
+    width: 100%;
+    border-right: 0;
+  }
+  .list-column.mobile-hidden {
+    display: none;
+  }
+  .side-drawer {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    border: 0;
+  }
+  .mobile-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    height: 62px;
+    padding: 0 16px env(safe-area-inset-bottom);
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    background: var(--bg-card);
+    border-top: 1px solid var(--border-hairline);
+  }
+  .mobile-nav button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .mobile-nav button.active {
+    color: var(--brand-600);
+  }
+  .mobile-icon-wrap {
+    position: relative;
+  }
+  .mobile-fab {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    justify-content: center;
+    background: var(--brand-600) !important;
+    color: #ffffff !important;
+  }
+}
+</style>

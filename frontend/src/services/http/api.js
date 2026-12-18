@@ -125,6 +125,7 @@ export const updateUserProfile = ({ username, nickName, avatar }) => {
 };
 
 export const getFriends = () => http.get("/friends");
+export const deleteFriend = (friendId) => http.delete('/friends/' + encodeURIComponent(friendId));
 
 export const getFriendRequests = () => http.get("/friend-requests");
 
@@ -136,6 +137,13 @@ export const operateFriendRequest = ({ requestId, action }) =>
 
 export const createGroup = ({ groupName, description = "", avatar = "" }) =>
   http.post("/groups", { groupName, description, avatar });
+
+const groupPath = (id) => "/groups/" + encodeURIComponent(id);
+export const getGroupMembers = (id) => http.get(groupPath(id) + "/members");
+export const renameGroup = (id, groupName) => http.patch(groupPath(id), { groupName });
+export const kickMember = (id, userId) => http.delete(groupPath(id) + "/members/" + encodeURIComponent(userId));
+export const leaveGroup = (id) => http.post(groupPath(id) + "/leave");
+export const dissolveGroup = (id) => http.delete(groupPath(id));
 
 export const getGroupInviteCode = (groupId) => http.get(`/groups/${groupId}/invite-code`);
 

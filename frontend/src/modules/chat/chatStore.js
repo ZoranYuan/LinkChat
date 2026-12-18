@@ -1,7 +1,11 @@
+import { messageTips } from "../../utils/messageTips.js";
 import { defineStore } from "pinia";
 import { computed, reactive, watch } from "vue";
 import {
   createFriendRequest,
+  leaveGroup,
+  dissolveGroup,
+  deleteFriend as deleteFriendRequest,
   createGroup as createGroupRequest,
   getAttachmentAccessURLs,
   getConversations,
@@ -39,6 +43,7 @@ import { createAttachmentResolver } from "./services/attachmentService.js";
 import { authUserProfile, initialUser, persistSession } from "./services/authService.js";
 import {
   applyMessagesToConversation,
+  fromConversationSnapshot,
   findConversation,
   sortConversations,
 } from "./utils/conversationState.js";
@@ -50,8 +55,10 @@ import {
 } from "./utils/messageComposer.js";
 import { mergeMessageLists, normalizeMessage } from "./utils/messageMerge.js";
 
+import { createReadReporter } from "./utils/readReceipts.js";
+
 const HISTORY_PAGE_SIZE = 30;
-const THEME_CONTACT_AVATAR = "#8b72d6";
+const THEME_CONTACT_AVATAR = "var(--im-primary-tint)";
 
 const state = reactive({
   authenticated: false,
@@ -59,7 +66,7 @@ const state = reactive({
   conversations: [],
   messages: {},
   contacts: [],
-  friendRequests: [],
+  friendNoticeCount: 0,
   activeConversationId: "",
   connection: "disconnected",
   loading: false,
@@ -105,20 +112,6 @@ const isSessionActive = ({ generation, userId }) =>
   generation === sessionGeneration &&
   userId !== "" &&
   userId === currentUserId();
-
-const formatTime = (timestamp) => {
-  if (!timestamp) return "";
-  const date = new Date(Number(timestamp));
-  const now = new Date();
-  if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-  }
-  return `${date.getMonth() + 1}/${date.getDate()}`;
-};
 
 /** 原子持久化确认消息和调用方已确认的本地连续序号。 */
 const persistConfirmedMessages = async (
@@ -217,6 +210,7 @@ const markPendingMessageFailed = (clientMsgId, conversationId, error) => {
   if (Number(message?.seq) > 0 || message?.sendStatus === "completed") return message;
   return updatePendingMessage(clientMsgId, conversationId, {
     sendStatus: "failed",
+    accepted: false,
     error: error?.message || String(error || "消息发送失败"),
   });
 };
@@ -417,6 +411,11 @@ const catchUpOfflineConversation = async (conversation, session) => {
 
     cursor = Number(persisted?.lastContinuousSeqByConversation?.[conversationId]) || nextCursor;
     conversation.lastContinuousSeq = cursor;
+    // 重连补拉也要更新打开的窗口，否则本地水位会超前于实际显示的消息。
+    if (state.activeConversationId === conversationId && messages.length) {
+      await mergeMessages(conversationId, messages, session);
+      if (!isSessionActive(session)) return;
+    }
 
     if (page?.hasMore && cursor <= previousCursor) {
       throw new Error(`离线分页游标未推进：${conversationId}`);
@@ -442,10 +441,14 @@ const processRealtimeMessage = async (rawMessage) => {
   const session = captureSession();
   let message = normalizeMessage(rawMessage);
   const conversationId = message.conversationId || "";
-  const conversation = findConversation(state.conversations, conversationId);
   if (!isSessionActive(session)) return;
-  if (!conversation || !message.messageId || Number(message.seq) <= 0) {
+  if (!conversationId || !message.messageId || Number(message.seq) <= 0) {
     throw new Error("实时消息缺少有效会话或消息信息");
+  }
+  // 同批帧并行分发。首条消息也可先于创建通知到达。
+  if (!findConversation(state.conversations, conversationId)) {
+    await syncCreatedConversation(conversationId, session);
+    if (!isSessionActive(session)) return;
   }
 
   const pending = message.clientMsgId
@@ -455,6 +458,9 @@ const processRealtimeMessage = async (rawMessage) => {
 
   return enqueueConversationMessage(conversationId, async () => {
     if (!isSessionActive(session)) return;
+    // 服务端快照仍未包含该会话时，忽略删除好友或退群前的迟到事件。
+    const conversation = findConversation(state.conversations, conversationId);
+    if (!conversation) return;
 
     const localBoundary = Number(conversation.lastContinuousSeq) || 0;
     const messageSeq = Number(message.seq);
@@ -498,13 +504,11 @@ const processRealtimeMessage = async (rawMessage) => {
     applyMessagesToConversation(
       conversation,
       messagesToPersist,
-      state.activeConversationId,
       currentUserId(),
     );
     updateConversationList();
     await persistConversation(conversation, session);
 
-    sendMessageRead(conversationId);
   });
 };
 
@@ -513,13 +517,12 @@ const upsertIncomingMessage = (payload) => {
   return processRealtimeMessage(payload);
 };
 
-const markSendStatusFailed = (clientMsgId, conversationId) => {
-  const failed = updatePendingMessage(clientMsgId, conversationId, {
-    sendStatus: "failed",
-    accepted: false,
-    error: "",
-  });
-  if (failed) pendingMessages.set(clientMsgId, failed);
+const markSendStatusFailed = (clientMsgId, conversationId, extra) => {
+  const pending = findPendingMessage(clientMsgId, conversationId);
+  if (!pending || pending.sendStatus === "failed" || Number(pending.seq) > 0) return;
+  const text = extra?.trim() || "发送失败，请重试";
+  markPendingMessageFailed(clientMsgId, conversationId, text);
+  messageTips.error(text);
 };
 
 /** 只为回执中匹配到的 clientMsgId 启动状态轮询。 */
@@ -532,7 +535,7 @@ const handleMessageSendAck = (ack) => {
   const conversationId = ack.conversationId || pending.conversationId;
   if (ack.status === "failed") {
     clearSendStatusPoll(clientMsgId);
-    markSendStatusFailed(clientMsgId, conversationId);
+    markSendStatusFailed(clientMsgId, conversationId, ack.extra);
     return;
   }
 
@@ -598,7 +601,7 @@ const pollSendMessageStatus = async (clientMsgId, conversationId, session, attem
 
   if (status?.status === "failed") {
     clearSendStatusPoll(clientMsgId);
-    markSendStatusFailed(clientMsgId, conversationId);
+    markSendStatusFailed(clientMsgId, conversationId, status.extra);
     return;
   }
 
@@ -637,32 +640,18 @@ const handleMessageReadNotice = (receipt) => {
     Number(conversation.readWatermark) || 0,
     lastReadSeq,
   );
-  return persistConversation(conversation);
 };
 
 /** 从服务端刷新会话快照，并保留内存中的本地连续序号。 */
-const refreshConversationSnapshot = async (session = captureSession()) => {
+const refreshConversationSnapshot = async (session = captureSession(), { reconnect = false } = {}) => {
   const items = await getConversations();
   if (!isSessionActive(session)) return [];
 
-  const localContinuousSeqByConversation = new Map(
-    state.conversations.map((conversation) => [
-      conversation.conversationId,
-      Number(conversation.lastContinuousSeq) || 0,
-    ]),
-  );
-  const readWatermarkByConversation = new Map(
-    state.conversations.map((conversation) => [
-      conversation.conversationId,
-      Number(conversation.readWatermark) || 0,
-    ]),
-  );
+  const current = new Map(state.conversations.map((item) => [item.conversationId, item]));
   const conversations = sortConversations(
-    (items || []).map((conversation) => ({
-      ...conversation,
-      lastContinuousSeq: localContinuousSeqByConversation.get(conversation.conversationId) || 0,
-      readWatermark: readWatermarkByConversation.get(conversation.conversationId) || 0,
-    })),
+    (items || []).map((item) =>
+      fromConversationSnapshot(item, current.get(item.conversationId), !reconnect),
+    ),
   );
   state.conversations = conversations;
   if (!findConversation(conversations, state.activeConversationId)) {
@@ -711,12 +700,10 @@ const syncConversationFromLocal = async (
     applyMessagesToConversation(
       conversation,
       messages,
-      state.activeConversationId,
       currentUserId(),
     );
     updateConversationList();
     await persistConversation(conversation, session);
-    sendMessageRead(conversationId);
   });
 };
 
@@ -728,21 +715,70 @@ const syncGroupMessageNotice = async (notice) => {
   return syncConversationFromLocal(conversationId, { targetSeq });
 };
 
-const handleFriendRequestNotice = async () => {
-  const session = captureSession();
-  const requests = await getFriendRequests();
-  if (!isSessionActive(session)) return;
+// 只保存红点。新通知到达后，较早发出的 GET 不应清除红点。
+// 删除前发出的列表请求可能更晚返回，避免旧结果恢复已删除的好友。
+let friendsVersion = 0;
+const applyFriends = (friends) => {
+  const byPeer = new Map(state.conversations
+    .filter((item) => Number(item.convType) === ConversationType.PRIVATE_CHAT)
+    .map((item) => [item.targetId, item.conversationId]));
+  state.contacts = (friends || []).map((item) => ({
+    id: item.friendUserId,
+    name: item.displayName || item.friendUsername || "好友",
+    username: item.friendUsername || "",
+    avatar: item.friendAvatar || "",
+    online: false,
+    avatarColor: THEME_CONTACT_AVATAR,
+    conversationId: byPeer.get(item.friendUserId) || "",
+  }));
+};
 
-  state.friendRequests = (requests || [])
-    .filter((item) => item.status === 1)
-    .map((item) => ({
-      id: item.requestId,
-      applicantUserId: item.applicantUserId || "",
-      name: item.applicantNickName || "新联系人",
-      note: item.message,
-      time: formatTime(item.applyTime),
-      avatarColor: "#8069a8",
-    }));
+const refreshFriends = async () => {
+  const session = captureSession();
+  const friendsLoad = ++friendsVersion;
+  const friends = await getFriends();
+  if (isSessionActive(session) && friendsLoad === friendsVersion) applyFriends(friends);
+};
+
+// 通知、首条消息和同意申请的 HTTP 回调可能同时到达，按登录会话合并请求。
+let creationSync = null;
+const syncCreatedConversation = async (conversationId, session = captureSession()) => {
+  if (!isSessionActive(session)) return;
+  const pending = creationSync;
+  if (pending && pending.generation === session.generation) {
+    await pending.task;
+    // 不同会话的通知可能发生在上一份快照读取之后。
+    if (!isSessionActive(session) || !conversationId || pending.id === conversationId ||
+        findConversation(state.conversations, conversationId)) return;
+    return syncCreatedConversation(conversationId, session);
+  }
+
+  const entry = { generation: session.generation, id: conversationId };
+  creationSync = entry;
+  entry.task = (async () => {
+    await refreshConversationSnapshot(session);
+    if (isSessionActive(session)) await refreshFriends();
+  })().finally(() => {
+    if (creationSync === entry) creationSync = null;
+  });
+  await entry.task;
+};
+
+const handleConversationCreated = async ({ conversationId }) => {
+  if (!conversationId) throw new Error("新会话通知缺少会话 ID");
+  await syncCreatedConversation(conversationId);
+};
+
+const handleFriendRequestNotice = () => {
+  if (!state.authenticated) return;
+  state.friendNoticeCount++;
+};
+
+const fetchPendingRequests = async () => {
+  const session = captureSession();
+  const rows = await getFriendRequests();
+  if (!isSessionActive(session)) return [];
+  return (rows || []).filter((item) => Number(item.status) === 1);
 };
 
 const wsClient = createWsClient({
@@ -750,6 +786,7 @@ const wsClient = createWsClient({
     state.connection = connection;
   },
   onOpen: () => {
+    readReporter.reconnect(state.conversations);
     if (pendingGroupEnterConversationID === state.activeConversationId) {
       sendGroupEnter(pendingGroupEnterConversationID);
     }
@@ -757,19 +794,21 @@ const wsClient = createWsClient({
   onBeforeReconnect: async () => {
     const session = captureSession();
     if (!isSessionActive(session)) return;
-    await refreshConversationSnapshot(session);
+    await refreshConversationSnapshot(session, { reconnect: true });
+    if (isSessionActive(session)) await refreshFriends();
     if (isSessionActive(session)) await catchUpAllOfflineConversations(session);
   },
   onReconnectPreparationError: (error) => {
     console.error("WebSocket 重连前离线补齐失败", error);
   },
+  onConversationCreated: handleConversationCreated,
   onMessagePush: upsertIncomingMessage,
   onMessageSendAck: handleMessageSendAck,
   onMessageReadNotice: handleMessageReadNotice,
   onGroupMessageNotice: syncGroupMessageNotice,
   onFriendRequestNotice: handleFriendRequestNotice,
   onErrorNotice: (notice) => {
-    console.error("服务端错误通知", notice);
+    messageTips.error(notice?.message || "请求失败，请重试");
   },
   onProtocolError: (error) => {
     console.error("WebSocket 批次处理失败", error);
@@ -793,27 +832,20 @@ const sendGroupEnter = (conversationId) => {
   return sent;
 };
 
-/** 发送当前会话的已读回执；实时消息和点击会话共用此方法。 */
-const sendMessageRead = (conversationId = state.activeConversationId) => {
+const readReporter = createReadReporter((payload) => wsClient.sendMessageRead(payload));
+
+watch(() => state.activeConversationId, (_, previous) => {
+  if (previous) readReporter.flush(previous);
+}, { flush: "sync" });
+
+const sendMessageRead = (conversationId, visibleSeq) => {
+  if (!state.authenticated || state.activeConversationId !== conversationId) return;
   const conversation = findConversation(state.conversations, conversationId);
-  const lastContinuousSeq = Number(conversation?.lastContinuousSeq) || 0;
-  if (
-    !conversation ||
-    state.activeConversationId !== conversationId ||
-    lastContinuousSeq <= 0 ||
-    !wsClient.isConnected()
-  )
-    return;
-
-  const boundaryMessage = (state.messages[conversationId] || []).find(
-    (message) => Number(message.seq) === lastContinuousSeq,
-  );
-  if (!boundaryMessage?.messageId || boundaryMessage.senderId === currentUserId()) return;
-
-  const sent = wsClient.sendMessageRead({
-    messageId: boundaryMessage.messageId,
-  });
-  if (sent) conversation.unread = 0;
+  if (!conversation) return;
+  const target = Math.min(Number(visibleSeq), Number(conversation.lastContinuousSeq));
+  if (!Number.isSafeInteger(target) || target <= 0) return;
+  if (target >= Number(conversation.latestSeq || 0)) conversation.unread = 0;
+  readReporter.queue(conversationId, target);
 };
 
 const connectSocket = ({ initialCatchupComplete = false } = {}) => {
@@ -826,6 +858,7 @@ const connectSocket = ({ initialCatchupComplete = false } = {}) => {
 };
 
 const clearAuthState = () => {
+  readReporter.reset();
   sessionGeneration += 1;
   startupCatchupGeneration = -1;
   pendingGroupEnterConversationID = "";
@@ -852,7 +885,7 @@ const clearAuthState = () => {
   state.conversations = [];
   state.messages = {};
   state.contacts = [];
-  state.friendRequests = [];
+  state.friendNoticeCount = 0;
   state.activeConversationId = "";
   state.historyHasMore = {};
   state.historyCursor = {};
@@ -938,39 +971,24 @@ export const useChatStore = defineStore("chat", () => {
       await pendingClear;
       if (!isSessionActive(session)) return;
 
-      const [cachedConversations, remoteResult, friends, requests] = await Promise.all([
+      const friendsLoad = ++friendsVersion;
+      const [cachedConversations, remoteResult, friends] = await Promise.all([
         queryConversationsByUserId(session.userId).catch(() => []),
         getConversations()
           .then((value) => ({ ok: true, value: value || [] }))
           .catch((error) => ({ ok: false, error })),
         getFriends(),
-        getFriendRequests(),
       ]);
       if (!isSessionActive(session)) return;
       if (!remoteResult.ok && !cachedConversations.length) throw remoteResult.error;
       let didInitialCatchup = false;
 
-      const cachedContinuousSeqByConversation = new Map(
-        cachedConversations.map((conversation) => [
-          conversation.conversationId,
-          Number(conversation.lastContinuousSeq) || 0,
-        ]),
-      );
-      const cachedReadWatermarkByConversation = new Map(
-        cachedConversations.map((conversation) => [
-          conversation.conversationId,
-          Number(conversation.readWatermark) || 0,
-        ]),
-      );
+      const cached = new Map(cachedConversations.map((item) => [item.conversationId, item]));
       const conversations = sortConversations(
         remoteResult.ok
-          ? (remoteResult.value || []).map((conversation) => ({
-              ...conversation,
-              lastContinuousSeq:
-                cachedContinuousSeqByConversation.get(conversation.conversationId) || 0,
-              readWatermark:
-                cachedReadWatermarkByConversation.get(conversation.conversationId) || 0,
-            }))
+          ? (remoteResult.value || []).map((item) =>
+              fromConversationSnapshot(item, cached.get(item.conversationId)),
+            )
           : cachedConversations,
       );
       state.conversations = conversations;
@@ -984,28 +1002,7 @@ export const useChatStore = defineStore("chat", () => {
         }
       }
 
-      const conversationByTargetId = new Map(
-        conversations.map((conversation) => [conversation.targetId, conversation]),
-      );
-      state.contacts = (friends || []).map((item) => ({
-        id: item.friendUserId,
-        name: item.displayName || item.friendUsername || "好友",
-        username: item.friendUsername || "",
-        avatar: item.friendAvatar || "",
-        online: false,
-        avatarColor: THEME_CONTACT_AVATAR,
-        conversationId: conversationByTargetId.get(item.friendUserId)?.conversationId || "",
-      }));
-      state.friendRequests = (requests || [])
-        .filter((item) => item.status === 1)
-        .map((item) => ({
-          id: item.requestId,
-          applicantUserId: item.applicantUserId || "",
-          name: item.applicantNickName || "新联系人",
-          note: item.message,
-          time: formatTime(item.applyTime),
-          avatarColor: "#8069a8",
-        }));
+      if (friendsLoad === friendsVersion) applyFriends(friends);
       if (!findConversation(state.conversations, state.activeConversationId)) {
         state.activeConversationId = "";
       }
@@ -1047,7 +1044,6 @@ export const useChatStore = defineStore("chat", () => {
   const selectConversation = async (conversationId) => {
     state.activeConversationId = conversationId;
     const conversation = findConversation(state.conversations, conversationId);
-    if (conversation) conversation.unread = 0;
     if (conversation?.convType === ConversationType.GROUP) {
       pendingGroupEnterConversationID = conversationId;
       sendGroupEnter(conversationId);
@@ -1261,16 +1257,31 @@ export const useChatStore = defineStore("chat", () => {
     }
     await deleteMessagesByConversation(currentUserId(), conversationId);
     const conversation = findConversation(state.conversations, conversationId);
-    if (conversation) conversation.lastContinuousSeq = 0;
+    if (conversation) {
+      conversation.lastContinuousSeq = Math.max(
+        Number(conversation.lastContinuousSeq) || 0,
+        Number(conversation.latestSeq) || 0,
+      );
+    }
   };
 
-  const handleFriendRequest = async (request, accepted) => {
-    await operateFriendRequest({
-      requestId: request.id,
-      action: accepted ? 1 : 2,
-    });
-    state.friendRequests = state.friendRequests.filter((item) => item.id !== request.id);
-    if (accepted) await loadWorkspace();
+  const deleteFriend = async (friendId) => {
+    const session = captureSession();
+    await deleteFriendRequest(friendId);
+    if (!isSessionActive(session)) return;
+    // 与服务端列表保持一致。仅移除入口，保留历史消息。
+    state.contacts = state.contacts.filter((item) => item.id !== friendId);
+    state.conversations = state.conversations.filter((item) =>
+      Number(item.convType) !== ConversationType.PRIVATE_CHAT || item.targetId !== friendId);
+    if (!activeConversation.value) state.activeConversationId = "";
+    const results = await Promise.allSettled([refreshFriends(), refreshConversationSnapshot(session)]);
+    return results.every((result) => result.status === "fulfilled");
+  };
+
+  const handleFriendRequest = async (requestId, accepted) => {
+    const session = captureSession();
+    await operateFriendRequest({ requestId, action: accepted ? 1 : 2 });
+    if (accepted) await syncCreatedConversation("", session);
   };
 
   const startConversation = async (contact) => {
@@ -1292,6 +1303,28 @@ export const useChatStore = defineStore("chat", () => {
 
     await selectConversation(conversation.conversationId);
     return conversation;
+  };
+
+  const syncGroupDetails = (id, name, count) => {
+    const item = state.conversations.find((row) =>
+      Number(row.convType) === ConversationType.GROUP && row.targetId === id);
+    if (!item) return;
+    item.displayName = name;
+    item.group = { ...item.group, groupId: id, groupName: name, memberCount: count };
+    void insertConversations(currentUserId(), [item]).catch(() => {});
+  };
+
+  const exitGroup = async (id, dissolve) => {
+    const session = captureSession();
+    await (dissolve ? dissolveGroup(id) : leaveGroup(id));
+    if (!isSessionActive(session)) return;
+    const matches = (row) => Number(row?.convType) === ConversationType.GROUP && row.targetId === id;
+    if (matches(activeConversation.value)) {
+      state.activeConversationId = "";
+      pendingGroupEnterConversationID = "";
+    }
+    state.conversations = state.conversations.filter((item) => !matches(item));
+    await replaceConversations(session.userId, state.conversations).catch(() => {});
   };
 
   const createGroup = async (form) => {
@@ -1360,11 +1393,17 @@ export const useChatStore = defineStore("chat", () => {
     sendAttachment,
     retryMessage,
     sendMessageRead,
+    flushMessageRead: readReporter.flush,
     clearConversation,
     handleFriendRequest,
+    fetchPendingRequests,
+    refreshFriends,
+    deleteFriend,
     addFriendRequest: createFriendRequest,
     startConversation,
     createGroup,
+    syncGroupDetails,
+    exitGroup,
     joinGroup,
     retryConnection,
     pauseUpload,

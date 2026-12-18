@@ -76,7 +76,7 @@ export const queryConversationsByUserId = async (userId) => {
 
   const db = await openIndexedDb();
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(CONVERSATION_STORE_NAME, "readonly");
+    const transaction = db.transaction(CONVERSATION_STORE_NAME, "readwrite");
     const index = transaction
       .objectStore(CONVERSATION_STORE_NAME)
       .index(CONVERSATION_INDEXES.USER_ID);
@@ -84,6 +84,12 @@ export const queryConversationsByUserId = async (userId) => {
 
     request.onsuccess = () => {
       const result = request.result || [];
+      // 旧版记录曾缓存对端已读水位。仅清理当前用户的旧字段，保留同步进度。
+      for (const record of result) {
+        if (!Object.hasOwn(record, "readWatermark")) continue;
+        delete record.readWatermark;
+        index.objectStore.put(record);
+      }
       result.sort(
         (left, right) =>
           Number(right.lastMessage?.sendTime || 0) - Number(left.lastMessage?.sendTime || 0),
