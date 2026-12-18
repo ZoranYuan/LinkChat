@@ -107,12 +107,13 @@ func (wh *Handler) handleMessageRead(ctx context.Context, connection *Connection
 	if err := proto.Unmarshal(data, &pb); err != nil {
 		return err
 	}
-	messageID := pb.GetMessageId()
-	if messageID == "" {
-		return errors.New("messageId 不能为空")
+	conversationID := pb.GetConversationId()
+	lastReadSeq := pb.GetLastReadSeq()
+	if conversationID == "" || lastReadSeq <= 0 {
+		return errors.New("已读上报参数无效")
 	}
 
-	return wh.app.HandleReadMessage(ctx, connection.UserID(), pb.GetMessageId())
+	return wh.app.HandleReadMessage(ctx, connection.UserID(), conversationID, lastReadSeq)
 }
 
 func (wh *Handler) handleGroupEnter(ctx context.Context, connection *Connection, data []byte) error {
@@ -182,7 +183,9 @@ func (wh *Handler) handleMessageSend(ctx context.Context, connection *Connection
 		case errors.Is(err, messageapp.ErrMessagePublishUncertain):
 			// Broker 可能已接收；保留 processing，让客户端开始查状态并在必要时用原 ID 重试。
 			entry.Status = "processing"
-		case errors.Is(err, messageapp.ErrNotGroupMember), errors.Is(err, messageapp.ErrNotFriends), errors.Is(err, messageapp.ErrForbidden):
+		case errors.Is(err, messageapp.ErrNotFriends):
+			entry.Error = "请先添加对方为好友"
+		case errors.Is(err, messageapp.ErrNotGroupMember), errors.Is(err, messageapp.ErrForbidden):
 			entry.Error = "无权在该会话发送消息"
 		case errors.Is(err, messageapp.ErrConversationNotFound):
 			entry.Error = "会话不存在"
@@ -192,6 +195,9 @@ func (wh *Handler) handleMessageSend(ctx context.Context, connection *Connection
 			log.Printf("消息投递失败：user=%s conversation=%s client_msg_id=%s error=%v",
 				connection.UserID(), conversationID, request.GetClientMsgId(), err)
 		}
+	}
+	if entry.Status != "failed" {
+		entry.Error = ""
 	}
 	return wh.replyMessageSendAck(connection, request.GetClientMsgId(), entry.Status, entry.Error, conversationID)
 }
@@ -271,18 +277,22 @@ func (wh *Handler) Upgrade(c *gin.Context) {
 		wh.config.WebSocket,
 	)
 
+	// 群在线索引必须在注册连接之前查好：注册与绑定会在 gateway 内同一把锁里完成，
+	// 早于读写循环启动，避免「连接已可收消息、但尚未进 groupConnections」的窗口漏推群消息。
+	// 查询本身仍是上线时的一次 DB IO，只是提前到注册之前，握手总耗时不变。
+	wh.gateway.beginGroupLoad(connection)
+	groupIDs, err := wh.app.ListActiveGroupIDsByUserID(userID)
+	if err != nil {
+		log.Printf("加载用户在线群聊索引失败：用户=%s 错误=%v（连接仍可用，但该连接的群消息推送不可用）", userID, err)
+		groupIDs = nil
+	}
+
 	if err := wh.gateway.RegisterAndStart(
 		connection,
+		groupIDs,
 		wh.dispatcher.Dispatch,
 		wh.gateway.Unregister,
 	); err != nil {
 		return
-	}
-	groupIDs, err := wh.app.ListActiveGroupIDsByUserID(userID)
-	if err != nil {
-		log.Printf("加载用户在线群聊索引失败：用户=%s 错误=%v", userID, err)
-	} else {
-		// 将当前连接绑定到用户当前活跃的群聊。
-		wh.gateway.BindOnlineGroups(connection, groupIDs)
 	}
 }

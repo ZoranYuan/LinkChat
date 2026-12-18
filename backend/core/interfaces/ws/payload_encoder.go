@@ -54,3 +54,7 @@ func messagePushToPB(event eventport.MessagePushEvent) *wspb.MessagePush {
 		AttachmentId:   event.AttachmentID,
 	}
 }
+
+func conversationCreatedToPB(event eventport.ConversationCreatedEvent) *wspb.ConversationCreated {
+	return &wspb.ConversationCreated{ConversationId: event.ConversationID}
+}

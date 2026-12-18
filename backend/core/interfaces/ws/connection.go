@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,7 +61,12 @@ func NewConnectionIdentity(userID, deviceID, platform, authSessionID string) (Co
 	}
 }
 
+// 非零大小保证不同入群周期的指针不同。
+type membershipToken struct{ _ byte }
+
 type Message struct {
+	GroupID            string
+	membership         *membershipToken // 每次重新入群都有新的标识，旧批次不能随重新入群复活。
 	Op                 string
 	Data               []byte
 	outboundEnqueuedAt time.Time
@@ -73,6 +79,7 @@ type Connection struct {
 	ctx  context.Context // 网络读写随连接关闭而取消。
 
 	identity ConnectionIdentity
+	groups   sync.Map // groupID -> membership，共享 Gateway 反向索引
 
 	pendingBatch      *PendingBatch
 	pendingBatchTimer *time.Ticker
@@ -137,6 +144,11 @@ func (s *Connection) marshalBatch(batch *MessageBatch) ([]byte, error) {
 }
 
 func (s *Connection) sendBatch(batch *MessageBatch) error {
+	// 聚合协程在出队后仍读取原切片统计耗时。只复制事件头，正文保持只读共享。
+	batch = &MessageBatch{BatchID: batch.BatchID, Messages: s.filterEvents(slices.Clone(batch.Messages))}
+	if len(batch.Messages) == 0 {
+		return nil
+	}
 	if batch.BatchID == "" {
 		batch.BatchID = uuid.NewString()
 	}
@@ -145,7 +157,7 @@ func (s *Connection) sendBatch(batch *MessageBatch) error {
 		return err
 	}
 
-	s.pendingBatch.addPending(batch.BatchID, payload, s.config.BatchAckTimeoutSeconds)
+	s.pendingBatch.addPending(batch.BatchID, batch.Messages, s.config.BatchAckTimeoutSeconds)
 
 	return s.write(gorilla.BinaryMessage, payload)
 }
@@ -364,6 +376,9 @@ func (s *Connection) accumulateLoop(
 				return
 			}
 
+			if !s.CanDeliver(item) {
+				continue
+			}
 			for _, batch := range accumulator.Append(item) {
 				if err := emitBatch(batch); err != nil {
 					if s.ctx.Err() == nil {
@@ -473,7 +488,7 @@ func (s *Connection) retryTimeoutBatches(now time.Time) error {
 		return err
 	}
 
-	var payloads [][]byte
+	var due []string
 	s.pendingBatch.mu.Lock()
 	for batchID, batch := range s.pendingBatch.items {
 		if now.Before(batch.nextRetryAt) {
@@ -486,11 +501,19 @@ func (s *Connection) retryTimeoutBatches(now time.Time) error {
 
 		batch.retries++
 		batch.nextRetryAt = now.Add(time.Duration(s.config.BatchAckTimeoutSeconds) * time.Second)
-		payloads = append(payloads, batch.payload)
+		due = append(due, batchID)
 	}
 	s.pendingBatch.mu.Unlock()
 
-	for _, payload := range payloads {
+	for _, id := range due {
+		batch := s.retryBatch(id)
+		if batch == nil {
+			continue
+		}
+		payload, err := s.marshalBatch(batch)
+		if err != nil {
+			return err
+		}
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
@@ -499,4 +522,56 @@ func (s *Connection) retryTimeoutBatches(now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func (s *Connection) HasGroup(id string) bool { _, ok := s.groups.Load(id); return ok }
+
+// CanDeliver 只读取本机连接状态，不解析正文，也不访问外部服务。
+func (s *Connection) CanDeliver(event Message) bool {
+	switch {
+	case event.GroupID != "":
+		if !s.HasGroup(event.GroupID) {
+			return false
+		}
+		if event.membership == nil {
+			return true
+		}
+		// 同一连接退出又重新入群后，不能重发上次入群期间的事件。
+		token, ok := s.groups.Load(event.GroupID)
+		return ok && token == event.membership
+	case event.Op == eventport.TypeMessagePush:
+		// 删除好友前已在途的私聊允许投递。后续可携带 SenderID，检查 !s.IsBlocked(event.SenderID)。
+		return true
+	default:
+		// 系统通知及控制事件保持放行。
+		return true
+	}
+}
+
+func (s *Connection) filterEvents(events []Message) []Message {
+	kept := events[:0]
+	for _, event := range events {
+		if s.CanDeliver(event) {
+			kept = append(kept, event)
+		}
+	}
+	clear(events[len(kept):])
+	return kept
+}
+
+// 只有 sendLoop 修改切片。ACK 仅删除映射，序列化和网络写入不持锁。
+func (s *Connection) retryBatch(id string) *MessageBatch {
+	p := s.pendingBatch
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	item := p.items[id]
+	if item == nil {
+		return nil
+	}
+	item.messages = s.filterEvents(item.messages)
+	if len(item.messages) == 0 {
+		delete(p.items, id)
+		return nil
+	}
+	return &MessageBatch{BatchID: id, Messages: item.messages}
 }

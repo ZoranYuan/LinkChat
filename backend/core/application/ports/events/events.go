@@ -40,6 +40,7 @@ func IsNonRetryable(err error) bool {
 }
 
 const (
+	TypeConversationCreated  = "ws:conversation_created"
 	TypeFriendRequestNotice  = "ws:friend_request_notice" // 好友申请提醒
 	TypeMessageRead          = "ws:message_read"          // 前端 -> 后端
 	TypeGroupEnter           = "ws:group_enter"           // 前端进入群聊时请求固定个人未读快照
@@ -66,6 +67,8 @@ type MessageReadNoticeEvent struct {
 	ConvType       domainconversation.ConvType `json:"convType"`
 	Avatar         string                      `json:"avatar,omitempty"`
 }
+
+type ConversationCreatedEvent struct{ ConversationID string }
 
 type FriendRequestNoticeEvent struct {
 	RequestID       string `json:"requestId"`
@@ -98,6 +101,7 @@ type MessagePushEvent struct {
 }
 
 type ReadReceiptEvent struct {
-	UserID    string `json:"userId"`    // 读者，来自 WS connection
-	MessageID string `json:"messageId"` // 连续已读边界那条消息
+	UserID         string `json:"userId"`
+	ConversationID string `json:"conversationId"`
+	LastReadSeq    int64  `json:"lastReadSeq"`
 }

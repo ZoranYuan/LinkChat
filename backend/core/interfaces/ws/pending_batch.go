@@ -6,8 +6,7 @@ import (
 )
 
 type PendingBatchItem struct {
-	batchID     string
-	payload     []byte
+	messages    []Message
 	nextRetryAt time.Time
 	retries     int
 }
@@ -24,13 +23,12 @@ func (p *PendingBatch) handleAck(batchID string) {
 	delete(p.items, batchID)
 }
 
-func (p *PendingBatch) addPending(batchID string, payload []byte, batchAckTimeoutSeconds int) {
+func (p *PendingBatch) addPending(batchID string, messages []Message, batchAckTimeoutSeconds int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.items[batchID] = &PendingBatchItem{
-		batchID: batchID,
-		payload: payload,
+		messages: messages,
 		nextRetryAt: time.Now().Add(
 			time.Duration(batchAckTimeoutSeconds) * time.Second,
 		),

@@ -16,11 +16,14 @@ import (
 var ErrGatewayClosed = errors.New("实时通道网关已关闭")
 
 type Gateway struct {
+	// 只在握手查询期间记录本机订阅变更，避免注册时重新绑定已被移出的成员。
+	pendingGroups map[*Connection]map[string]bool
+	// 群状态只检查一次，接收者直接使用本机在线订阅索引。
 	mu                sync.RWMutex
 	connections       map[string]*Connection
 	userConnections   map[string]map[string]struct{} //  用户当前有哪些在线连接
-	groupConnections   map[string]map[string]struct{} //  群聊当前有哪些在线成员连接
-	connectionGroups   map[string]map[string]struct{} //  连接所属哪些在线群聊，断线时反向清理
+	groupConnections  map[string]map[string]struct{} //  群聊当前有哪些在线成员连接
+	connectionGroups  map[string]*sync.Map           //  连接所属哪些在线群聊，断线时反向清理
 	networkCtx        context.Context
 	cancelNetworkCtx  context.CancelFunc
 	businessCtx       context.Context
@@ -33,14 +36,15 @@ func NewGateway(serviceCtx context.Context) *Gateway {
 	networkCtx, cancelNetworkCtx := context.WithCancel(serviceCtx)
 	businessCtx, cancelBusinessCtx := context.WithCancel(serviceCtx)
 	return &Gateway{
+		pendingGroups:     make(map[*Connection]map[string]bool),
 		networkCtx:        networkCtx,
 		cancelNetworkCtx:  cancelNetworkCtx,
 		businessCtx:       businessCtx,
 		cancelBusinessCtx: cancelBusinessCtx,
 		connections:       make(map[string]*Connection),
 		userConnections:   make(map[string]map[string]struct{}),
-		groupConnections:   make(map[string]map[string]struct{}),
-		connectionGroups:   make(map[string]map[string]struct{}),
+		groupConnections:  make(map[string]map[string]struct{}),
+		connectionGroups:  make(map[string]*sync.Map),
 	}
 }
 
@@ -95,14 +99,41 @@ func (g *Gateway) Shutdown(ctx context.Context) error {
 	}
 }
 
-// RegisterAndStart 在同一把锁内检查停机状态并计数，只有入站分发结束才扣减计数。
+func (g *Gateway) beginGroupLoad(c *Connection) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pendingGroups[c] = make(map[string]bool)
+}
+
+// 调用者持有写锁，先应用上线快照，再应用查询期间的加群、移出或解散事件。
+func (g *Gateway) bindLoadedGroupsLocked(c *Connection, ids []string) {
+	changes := g.pendingGroups[c]
+	delete(g.pendingGroups, c)
+	if len(changes) == 0 {
+		g.bindOnlineGroupsLocked(c, ids)
+		return
+	}
+	for _, id := range ids {
+		if _, changed := changes[id]; !changed {
+			g.bindOnlineGroupsLocked(c, []string{id})
+		}
+	}
+	for id, joined := range changes {
+		if joined {
+			g.bindOnlineGroupsLocked(c, []string{id})
+		}
+	}
+}
+
 func (g *Gateway) RegisterAndStart(
 	connection *Connection,
+	groupIDs []string,
 	handler MessageHandler,
 	onClose func(*Connection),
 ) error {
 	g.mu.Lock()
 	if g.closing {
+		delete(g.pendingGroups, connection)
 		g.mu.Unlock()
 		metrics.WSConnectionsTotal.WithLabelValues("rejected").Inc()
 		connection.Close()
@@ -110,6 +141,7 @@ func (g *Gateway) RegisterAndStart(
 	}
 
 	g.registerLocked(connection)
+	g.bindLoadedGroupsLocked(connection, groupIDs)
 	g.dispatchWg.Add(1)
 	connection.Start(g.businessCtx, handler, onClose, func(_ *Connection) {
 		g.dispatchWg.Done()
@@ -149,13 +181,16 @@ func (g *Gateway) Unregister(connection *Connection) {
 	if len(ids) == 0 {
 		delete(g.userConnections, connection.UserID())
 	}
-	for groupID := range g.connectionGroups[connectionID] {
+	connection.groups.Range(func(key, _ any) bool {
+		groupID := key.(string)
+		connection.groups.Delete(key)
 		connections := g.groupConnections[groupID]
 		delete(connections, connectionID)
 		if len(connections) == 0 {
 			delete(g.groupConnections, groupID)
 		}
-	}
+		return true
+	})
 	delete(g.connectionGroups, connectionID)
 	g.mu.Unlock()
 }
@@ -190,6 +225,10 @@ func (g *Gateway) DeliverMessageReadNotice(userID string, event eventport.Messag
 	return g.deliverToUser(userID, eventport.TypeMessageReadNotice, messageReadNoticeToPB(event))
 }
 
+func (g *Gateway) DeliverConversationCreated(userID string, event eventport.ConversationCreatedEvent) error {
+	return g.deliverToUser(userID, eventport.TypeConversationCreated, conversationCreatedToPB(event))
+}
+
 func (g *Gateway) DeliverFriendRequestNotice(userID string, event eventport.FriendRequestNoticeEvent) error {
 	return g.deliverToUser(userID, eventport.TypeFriendRequestNotice, friendRequestNoticeToPB(event))
 }
@@ -217,21 +256,22 @@ func (g *Gateway) deliverToUser(userID, eventType string, event proto.Message) e
 	return nil
 }
 
+// BindOnlineGroups 供运行时动态入群等场景调用，调用方无需持有锁。
 func (g *Gateway) BindOnlineGroups(connection *Connection, groupIDs []string) {
-	if connection == nil {
-		return
-	}
 	g.mu.Lock()
-	if g.closing || g.connections[connection.ConnectionID()] == nil {
-		g.mu.Unlock()
+	defer g.mu.Unlock()
+	g.bindOnlineGroupsLocked(connection, groupIDs)
+}
+
+func (g *Gateway) bindOnlineGroupsLocked(connection *Connection, groupIDs []string) {
+	if connection == nil || g.closing {
 		return
 	}
 	connectionID := connection.ConnectionID()
-	groups := g.connectionGroups[connectionID]
-	if groups == nil {
-		groups = make(map[string]struct{})
-		g.connectionGroups[connectionID] = groups
+	if g.connections[connectionID] != connection {
+		return
 	}
+	g.connectionGroups[connectionID] = &connection.groups
 	for _, groupID := range groupIDs {
 		if groupID == "" {
 			continue
@@ -241,21 +281,22 @@ func (g *Gateway) BindOnlineGroups(connection *Connection, groupIDs []string) {
 			connections = make(map[string]struct{})
 			g.groupConnections[groupID] = connections
 		}
-		if _, exists := connections[connectionID]; !exists {
-			connections[connectionID] = struct{}{}
-		}
-		groups[groupID] = struct{}{}
+		connections[connectionID] = struct{}{}
+		connection.groups.LoadOrStore(groupID, new(membershipToken))
 	}
-	g.mu.Unlock()
 }
 
 func (g *Gateway) deliverToGroup(groupID, eventType string, event proto.Message, excludeUserID string) error {
+	if g.OnlineGroupConnectionCount(groupID) == 0 {
+		return nil
+	}
 	payload, err := proto.Marshal(event)
 	if err != nil {
 		return err
 	}
-	message := Message{Op: eventType, Data: payload}
-	for _, connection := range g.connectionsForGroup(groupID) {
+	for _, recipient := range g.connectionsForGroup(groupID) {
+		connection := recipient.conn
+		message := Message{Op: eventType, Data: payload, GroupID: groupID, membership: recipient.membership}
 		// 排除发送者自身
 		if excludeUserID != "" && connection.UserID() == excludeUserID {
 			continue
@@ -299,14 +340,21 @@ func (g *Gateway) connectionsForUser(userID string) []*Connection {
 	return result
 }
 
-func (g *Gateway) connectionsForGroup(groupID string) []*Connection {
+type recipient struct {
+	conn       *Connection
+	membership *membershipToken
+}
+
+func (g *Gateway) connectionsForGroup(groupID string) []recipient {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	ids := g.groupConnections[groupID]
-	result := make([]*Connection, 0, len(ids))
+	result := make([]recipient, 0, len(ids))
 	for id := range ids {
-		if connection := g.connections[id]; connection != nil {
-			result = append(result, connection)
+		if conn := g.connections[id]; conn != nil {
+			if token, ok := conn.groups.Load(groupID); ok {
+				result = append(result, recipient{conn, token.(*membershipToken)})
+			}
 		}
 	}
 	return result
@@ -320,4 +368,50 @@ func (g *Gateway) snapshot() []*Connection {
 		result = append(result, connection)
 	}
 	return result
+}
+
+func (g *Gateway) JoinOnlineGroup(groupID, userID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for c, changes := range g.pendingGroups {
+		if c.UserID() == userID {
+			changes[groupID] = true
+		}
+	}
+	for id := range g.userConnections[userID] {
+		g.bindOnlineGroupsLocked(g.connections[id], []string{groupID})
+	}
+}
+
+func (g *Gateway) RemoveOnlineMember(groupID, userID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for c, changes := range g.pendingGroups {
+		if c.UserID() == userID {
+			changes[groupID] = false
+		}
+	}
+	for id := range g.userConnections[userID] {
+		delete(g.groupConnections[groupID], id)
+		if groups := g.connectionGroups[id]; groups != nil {
+			groups.Delete(groupID)
+		}
+	}
+	if len(g.groupConnections[groupID]) == 0 {
+		delete(g.groupConnections, groupID)
+	}
+}
+
+func (g *Gateway) RemoveOnlineGroup(groupID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, changes := range g.pendingGroups {
+		changes[groupID] = false
+	}
+	for id := range g.groupConnections[groupID] {
+		if groups := g.connectionGroups[id]; groups != nil {
+			groups.Delete(groupID)
+		}
+	}
+	delete(g.groupConnections, groupID)
 }

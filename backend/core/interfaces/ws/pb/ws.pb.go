@@ -170,10 +170,11 @@ func (x *EventBatchAck) GetBatchId() string {
 }
 
 type MessageReadRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	MessageId     string                 `protobuf:"bytes,1,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ConversationId string                 `protobuf:"bytes,1,opt,name=conversation_id,json=conversationId,proto3" json:"conversation_id,omitempty"`
+	LastReadSeq    int64                  `protobuf:"varint,2,opt,name=last_read_seq,json=lastReadSeq,proto3" json:"last_read_seq,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MessageReadRequest) Reset() {
@@ -206,11 +207,18 @@ func (*MessageReadRequest) Descriptor() ([]byte, []int) {
 	return file_core_interfaces_ws_ws_proto_rawDescGZIP(), []int{3}
 }
 
-func (x *MessageReadRequest) GetMessageId() string {
+func (x *MessageReadRequest) GetConversationId() string {
 	if x != nil {
-		return x.MessageId
+		return x.ConversationId
 	}
 	return ""
+}
+
+func (x *MessageReadRequest) GetLastReadSeq() int64 {
+	if x != nil {
+		return x.LastReadSeq
+	}
+	return 0
 }
 
 type GroupEnterRequest struct {
@@ -849,6 +857,51 @@ func (x *MessagePush) GetAttachmentId() string {
 	return ""
 }
 
+// 好友申请通过后，仅申请方据此拉取权威会话和好友资料。
+type ConversationCreated struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ConversationId string                 `protobuf:"bytes,1,opt,name=conversation_id,json=conversationId,proto3" json:"conversation_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ConversationCreated) Reset() {
+	*x = ConversationCreated{}
+	mi := &file_core_interfaces_ws_ws_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConversationCreated) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConversationCreated) ProtoMessage() {}
+
+func (x *ConversationCreated) ProtoReflect() protoreflect.Message {
+	mi := &file_core_interfaces_ws_ws_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConversationCreated.ProtoReflect.Descriptor instead.
+func (*ConversationCreated) Descriptor() ([]byte, []int) {
+	return file_core_interfaces_ws_ws_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ConversationCreated) GetConversationId() string {
+	if x != nil {
+		return x.ConversationId
+	}
+	return ""
+}
+
 var File_core_interfaces_ws_ws_proto protoreflect.FileDescriptor
 
 const file_core_interfaces_ws_ws_proto_rawDesc = "" +
@@ -862,10 +915,10 @@ const file_core_interfaces_ws_ws_proto_rawDesc = "" +
 	"\x06frames\x18\x01 \x03(\v2\x0e.im.ws.WsFrameR\x06frames\x12\x19\n" +
 	"\bbatch_id\x18\x02 \x01(\tR\abatchId\"*\n" +
 	"\rEventBatchAck\x12\x19\n" +
-	"\bbatch_id\x18\x01 \x01(\tR\abatchId\"9\n" +
-	"\x12MessageReadRequest\x12\x1d\n" +
-	"\n" +
-	"message_id\x18\x01 \x01(\tR\tmessageIdJ\x04\b\x02\x10\x03\".\n" +
+	"\bbatch_id\x18\x01 \x01(\tR\abatchId\"a\n" +
+	"\x12MessageReadRequest\x12'\n" +
+	"\x0fconversation_id\x18\x01 \x01(\tR\x0econversationId\x12\"\n" +
+	"\rlast_read_seq\x18\x02 \x01(\x03R\vlastReadSeq\".\n" +
 	"\x11GroupEnterRequest\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\"E\n" +
 	"\x1bConnectionVisibilityRequest\x12\x1b\n" +
@@ -924,7 +977,9 @@ const file_core_interfaces_ws_ws_proto_rawDesc = "" +
 	"\rclient_msg_id\x18\v \x01(\tR\vclientMsgId\x12\x16\n" +
 	"\x06status\x18\x0e \x01(\x05R\x06status\x12#\n" +
 	"\rattachment_id\x18\x19 \x01(\tR\fattachmentIdJ\x04\b\x04\x10\x05J\x04\b\x06\x10\aJ\x04\b\n" +
-	"\x10\vJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x12\x10\x19B'Z%IM_backend/core/interfaces/ws/pb;wspbb\x06proto3"
+	"\x10\vJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x12\x10\x19\">\n" +
+	"\x13ConversationCreated\x12'\n" +
+	"\x0fconversation_id\x18\x01 \x01(\tR\x0econversationIdB'Z%IM_backend/core/interfaces/ws/pb;wspbb\x06proto3"
 
 var (
 	file_core_interfaces_ws_ws_proto_rawDescOnce sync.Once
@@ -938,7 +993,7 @@ func file_core_interfaces_ws_ws_proto_rawDescGZIP() []byte {
 	return file_core_interfaces_ws_ws_proto_rawDescData
 }
 
-var file_core_interfaces_ws_ws_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_core_interfaces_ws_ws_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_core_interfaces_ws_ws_proto_goTypes = []any{
 	(*WsFrame)(nil),                     // 0: im.ws.WsFrame
 	(*EventBatch)(nil),                  // 1: im.ws.EventBatch
@@ -953,6 +1008,7 @@ var file_core_interfaces_ws_ws_proto_goTypes = []any{
 	(*FriendRequestNotice)(nil),         // 10: im.ws.FriendRequestNotice
 	(*ErrorNotice)(nil),                 // 11: im.ws.ErrorNotice
 	(*MessagePush)(nil),                 // 12: im.ws.MessagePush
+	(*ConversationCreated)(nil),         // 13: im.ws.ConversationCreated
 }
 var file_core_interfaces_ws_ws_proto_depIdxs = []int32{
 	0, // 0: im.ws.EventBatch.frames:type_name -> im.ws.WsFrame
@@ -975,7 +1031,7 @@ func file_core_interfaces_ws_ws_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_core_interfaces_ws_ws_proto_rawDesc), len(file_core_interfaces_ws_ws_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

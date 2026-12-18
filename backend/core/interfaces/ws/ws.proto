@@ -19,8 +19,8 @@ message EventBatchAck {
 }
 
 message MessageReadRequest {
-  string message_id = 1;
-  reserved 2;
+  string conversation_id = 1;
+  int64 last_read_seq = 2;
 }
 
 message GroupEnterRequest {
@@ -97,4 +97,9 @@ message MessagePush {
 
   // 路由、用户展示以及媒体子表字段不属于消息推送本体。
   reserved 4, 6, 10, 12, 13, 18 to 24;
+}
+
+// 好友申请通过后，仅申请方据此拉取权威会话和好友资料。
+message ConversationCreated {
+  string conversation_id = 1;
 }
