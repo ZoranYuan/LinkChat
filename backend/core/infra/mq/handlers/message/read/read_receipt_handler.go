@@ -3,6 +3,7 @@ package read
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 
@@ -61,43 +62,42 @@ func (h *ReadReceiptHandler) Managed() {}
 // Handle 处理一条已读事件。约定：成功返回 nil，失败返回 error，绝不自行 Complete。
 func (h *ReadReceiptHandler) Handle(ctx context.Context, item *kafka.MessageItem) error {
 	var e eventport.ReadReceiptEvent
-	if err := json.Unmarshal(item.Record.Value, &e); err != nil || e.UserID == "" || e.MessageID == "" {
-		return eventport.NonRetryable(fmt.Errorf("已读事件毒消息：userId=%s messageId=%s err=%v",
-			e.UserID, e.MessageID, err))
+	if err := json.Unmarshal(item.Record.Value, &e); err != nil ||
+		e.UserID == "" || e.ConversationID == "" || e.LastReadSeq <= 0 {
+		return eventport.NonRetryable(fmt.Errorf("已读事件毒消息：userId=%s conv=%s seq=%d err=%v",
+			e.UserID, e.ConversationID, e.LastReadSeq, err))
 	}
 
-	// ① 反查消息：瞬时失败 return err 触发重试。
-	msg, err := h.messageRepository.FindMessageByMessageID(ctx, e.MessageID)
-	if err != nil {
-		return err
-	}
-	if msg == nil || msg.Seq <= 0 {
-		// 消息不存在（已删）——确定性失败，重试无意义，直接死信。
-		return eventport.NonRetryable(fmt.Errorf("已读事件消息不存在：message=%s", e.MessageID))
-	}
-
-	conv, err := h.conversationRepository.FindConversationByID(ctx, msg.ConversationID)
+	conv, err := h.conversationRepository.FindConversationByID(ctx, e.ConversationID)
 	if err != nil {
 		return err
 	}
 	if conv == nil {
-		return eventport.NonRetryable(fmt.Errorf("已读事件会话不存在：conv=%s", msg.ConversationID))
+		return eventport.NonRetryable(fmt.Errorf("已读事件会话不存在：conv=%s", e.ConversationID))
 	}
 
-	// ② seq 上限校验：拒绝异常数据把水位推到未来。确定性失败。
-	latestSeq, err := h.conversationRepository.GetConversationSeq(ctx, msg.ConversationID)
+	latestSeq, err := h.conversationRepository.GetConversationSeq(ctx, e.ConversationID)
 	if err != nil {
 		return err
 	}
-	if msg.Seq > latestSeq {
-		return eventport.NonRetryable(fmt.Errorf("已读事件 seq 越界：message=%s seq=%d latest=%d",
-			e.MessageID, msg.Seq, latestSeq))
+	if e.LastReadSeq > latestSeq {
+		return eventport.NonRetryable(fmt.Errorf("已读事件 seq 越界：conv=%s seq=%d latest=%d",
+			e.ConversationID, e.LastReadSeq, latestSeq))
 	}
 
 	eventID := readEventID(e)
-	hash := fmt.Sprintf("%s:%d", msg.ConversationID, msg.Seq)
+	hash := fmt.Sprintf("%s:%d", e.ConversationID, e.LastReadSeq)
 
-	// ③ 三态幂等 + 写水位，同一事务原子。
+	var peerID string
+	if conv.ConvType == domainconversation.PrivateChat {
+		switch e.UserID {
+		case conv.UserID1:
+			peerID = conv.UserID2
+		case conv.UserID2:
+			peerID = conv.UserID1
+		}
+	}
+
 	var notify bool
 	err = h.txManager.WithinTransaction(ctx, func(tx any) error {
 		inboxTx := h.inbox.WithTx(tx)
@@ -111,14 +111,21 @@ func (h *ReadReceiptHandler) Handle(ctx context.Context, item *kafka.MessageItem
 		case found && old == hash:
 			return nil // duplicate：合法重投
 		case found && old != hash:
-			// conflict：确定性失败但无害，告警后进死信留痕，不推进水位。
+			// 两次请求不一致
 			return eventport.NonRetryable(fmt.Errorf("已读事件 inbox 冲突：eventID=%s old=%s new=%s",
 				eventID, old, hash))
 		}
 
-		if err := h.userConversationRepository.WithTx(tx).UpdateReadSeqBatch(ctx,
+		userConvRepo := h.userConversationRepository.WithTx(tx)
+		if _, err := userConvRepo.FindUserConversationByUserIDAndConversationID(ctx, e.UserID, e.ConversationID); err != nil {
+			if errors.Is(err, domainconversation.ErrConversationNotCreated) {
+				return eventport.NonRetryable(fmt.Errorf("已读事件用户不在会话中：user=%s conv=%s", e.UserID, e.ConversationID))
+			}
+			return err
+		}
+		if err := userConvRepo.UpdateReadSeqBatch(ctx,
 			[]domainconversation.ReadSeqUpdate{{
-				UserID: e.UserID, ConversationID: msg.ConversationID, LastReadSeq: msg.Seq,
+				UserID: e.UserID, ConversationID: e.ConversationID, LastReadSeq: e.LastReadSeq,
 			}}); err != nil {
 			return err
 		}
@@ -128,33 +135,28 @@ func (h *ReadReceiptHandler) Handle(ctx context.Context, item *kafka.MessageItem
 			return err
 		}
 		// 只给私聊推回执：群聊已读仅用于水位/未读数，逐个推会造成广播风暴且前端不展示。
-		notify = conv.ConvType == domainconversation.PrivateChat &&
-			msg.SenderID != "" && msg.SenderID != e.UserID
+		notify = conv.ConvType == domainconversation.PrivateChat && peerID != ""
 		return nil
 	})
 	if err != nil {
-		// 事务内返回的 NonRetryable 需要透传（保留"不重试"语义）；
-		// 其余（DB 抖动等）是瞬时错误，交给 consumer 重试。
 		return err
 	}
 
-	// ④ 事务外推回执，失败只记日志，不影响已落库水位。
 	if notify && h.userDelivery != nil {
 		ev := eventport.MessageReadNoticeEvent{
 			UserID:         e.UserID,
-			ConversationID: msg.ConversationID,
-			LastReadSeq:    msg.Seq,
+			ConversationID: e.ConversationID,
+			LastReadSeq:    e.LastReadSeq,
 			ConvType:       conv.ConvType,
 		}
-		if err := h.userDelivery.DeliverMessageReadNotice(msg.SenderID, ev); err != nil {
+		if err := h.userDelivery.DeliverMessageReadNotice(peerID, ev); err != nil {
 			log.Printf("已读回执推送失败：recipient=%s reader=%s conv=%s seq=%d err=%v",
-				msg.SenderID, e.UserID, msg.ConversationID, msg.Seq, err)
+				peerID, e.UserID, e.ConversationID, e.LastReadSeq, err)
 		}
 	}
-	return nil // consumer 收到 nil 后 Complete
+	return nil
 }
 
-// readEventID 稳定幂等键：同一读者重复已读同一条消息只处理一次。
 func readEventID(e eventport.ReadReceiptEvent) string {
-	return e.UserID + ":" + e.MessageID
+	return fmt.Sprintf("%s:%s:%d", e.UserID, e.ConversationID, e.LastReadSeq)
 }

@@ -11,6 +11,7 @@ type ReadSeqUpdate struct {
 }
 
 type UserConversationRepository interface {
+	ListPeerReadWatermarks(ctx context.Context, peerByConversation map[string]string) (map[string]int64, error)
 	CreateUserConversation(ctx context.Context, conversation *UserConversation) error
 	FindUserConversationByUserIDAndConversationID(ctx context.Context, userID, conversationID string) (*UserConversation, error)
 	CaptureGroupUnreadSnapshot(ctx context.Context, userID, conversationID string, latestSeq int64) (*UserConversation, error)
@@ -18,6 +19,7 @@ type UserConversationRepository interface {
 	UpdateReadSeqBatch(ctx context.Context, updates []ReadSeqUpdate) error
 	AdvanceReadSeq(ctx context.Context, conversation *UserConversation) (bool, error)
 	ListUserConversationsByUserID(ctx context.Context, userID string) ([]*UserConversation, error)
+	DeleteByConversation(context.Context, string) error
 	DelUserConversation(ctx context.Context, userID string, conversationID string) error
 	WithTx(tx any) UserConversationRepository
 }

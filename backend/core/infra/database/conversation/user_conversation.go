@@ -18,6 +18,28 @@ func NewUserConversationRepository(db *gorm.DB) *UserConversationRepository {
 	return &UserConversationRepository{db: db}
 }
 
+// 按复合主键精确匹配对端与会话，避免读取本人或其他会话的水位。
+func (r *UserConversationRepository) ListPeerReadWatermarks(ctx context.Context, peers map[string]string) (map[string]int64, error) {
+	result := make(map[string]int64, len(peers))
+	if len(peers) == 0 {
+		return result, nil
+	}
+	pairs := make([][]any, 0, len(peers))
+	for conversationID, peerID := range peers {
+		pairs = append(pairs, []any{peerID, conversationID})
+	}
+	var rows []UserConversationModel
+	err := r.db.WithContext(ctx).Select("conversation_id", "last_read_seq").
+		Where("(user_id, conversation_id) IN ?", pairs).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		result[row.ConversationID] = row.LastReadSeq
+	}
+	return result, nil
+}
+
 func (r *UserConversationRepository) upsert(
 	ctx context.Context,
 	m *UserConversationModel,
@@ -48,7 +70,7 @@ func (r *UserConversationRepository) UpdateReadSeq(
 	})
 }
 
-// UpdateReadSeqBatch 一次推进本批发送者的已读水位，重复记录通过 GREATEST 保留最大值。
+// UpdateReadSeqBatch 逐条推进水位：记录不存在则跳过，不创建；GREATEST 保证乱序不回退。
 func (r *UserConversationRepository) UpdateReadSeqBatch(
 	ctx context.Context,
 	updates []domainconversation.ReadSeqUpdate,
@@ -56,31 +78,17 @@ func (r *UserConversationRepository) UpdateReadSeqBatch(
 	if len(updates) == 0 {
 		return nil
 	}
-
-	rows := make([]UserConversationModel, len(updates))
-	for i, update := range updates {
-		rows[i] = UserConversationModel{
-			UserID:         update.UserID,
-			ConversationID: update.ConversationID,
-			LastReadSeq:    update.LastReadSeq,
+	for _, u := range updates {
+		if err := r.db.WithContext(ctx).
+			Model(&UserConversationModel{}).
+			Where("user_id = ? AND conversation_id = ?", u.UserID, u.ConversationID).
+			Update("last_read_seq", gorm.Expr("GREATEST(last_read_seq, ?)", u.LastReadSeq)).Error; err != nil {
+			return err
 		}
 	}
-
-	return r.db.WithContext(ctx).
-		Clauses(clause.OnConflict{
-			Columns: []clause.Column{
-				{Name: "user_id"},
-				{Name: "conversation_id"},
-			},
-			DoUpdates: clause.Assignments(map[string]interface{}{
-				"last_read_seq": gorm.Expr("GREATEST(last_read_seq, VALUES(last_read_seq))"),
-			}),
-		}).
-		Create(&rows).Error
+	return nil
 }
 
-// AdvanceReadSeq atomically advances the read cursor and reports whether the
-// stored value actually moved forward. The result controls read notifications.
 func (r *UserConversationRepository) AdvanceReadSeq(
 	ctx context.Context,
 	uc *domainconversation.UserConversation,
@@ -229,4 +237,8 @@ func (r *UserConversationRepository) DelUserConversation(ctx context.Context, us
 	return r.db.WithContext(ctx).
 		Where("user_id = ? AND conversation_id =? ", userID, conversationID).
 		Delete(&UserConversationModel{}).Error
+}
+
+func (r *UserConversationRepository) DeleteByConversation(ctx context.Context, id string) error {
+	return r.db.WithContext(ctx).Where("conversation_id = ?", id).Delete(&UserConversationModel{}).Error
 }

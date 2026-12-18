@@ -10,8 +10,8 @@ import (
 	usercache "IM_backend/core/application/ports/cache/user"
 	domainconversation "IM_backend/core/domain/conversation"
 	domainfriend "IM_backend/core/domain/friend"
-	domainmessage "IM_backend/core/domain/message"
 	domaingroup "IM_backend/core/domain/group"
+	domainmessage "IM_backend/core/domain/message"
 	domainuser "IM_backend/core/domain/user"
 )
 
@@ -84,7 +84,7 @@ type UserConversationApplication struct {
 	friendRepository           domainfriend.FriendRepository
 	userRepository             domainuser.UserRepository
 	userProfileCache           usercache.ProfileCache
-	groupApplication            groupInfoService
+	groupApplication           groupInfoService
 	userConversationRepository domainconversation.UserConversationRepository
 	conversationRepository     domainconversation.ConversationRepository
 	messageRepository          domainmessage.MessageRepository
@@ -103,7 +103,7 @@ func NewUserConversationApplication(
 		friendRepository:           friendRepository,
 		userRepository:             userRepository,
 		userProfileCache:           userProfileCache,
-		groupApplication:            groupApplication,
+		groupApplication:           groupApplication,
 		userConversationRepository: userConversationRepository,
 		conversationRepository:     conversationRepository,
 		messageRepository:          messageRepository,
@@ -138,6 +138,7 @@ func (uc *UserConversationApplication) GetUserConversationsByUserID(ctx context.
 
 	conversationByID := make(map[string]*domainconversation.Conversation, len(conversations))
 	privatePeerIDs := make([]string, 0, len(conversations))
+	peerByConversation := make(map[string]string)
 	privateSeen := make(map[string]struct{}, len(conversations))
 	groupIDs := make([]string, 0, len(conversations))
 	groupSeen := make(map[string]struct{}, len(conversations))
@@ -158,6 +159,7 @@ func (uc *UserConversationApplication) GetUserConversationsByUserID(ctx context.
 			}
 
 			if peerID != "" {
+				peerByConversation[conv.ConversationID] = peerID
 				if _, ok := privateSeen[peerID]; !ok {
 					privateSeen[peerID] = struct{}{}
 					privatePeerIDs = append(privatePeerIDs, peerID)
@@ -173,6 +175,11 @@ func (uc *UserConversationApplication) GetUserConversationsByUserID(ctx context.
 			groupSeen[conv.GroupID] = struct{}{}
 			groupIDs = append(groupIDs, conv.GroupID)
 		}
+	}
+
+	watermarks, err := uc.userConversationRepository.ListPeerReadWatermarks(ctx, peerByConversation)
+	if err != nil {
+		return nil, err
 	}
 
 	latestMessages, err := uc.messageRepository.GetLatestMessagesByConversationIDs(ctx, conversationIDs)
@@ -245,8 +252,8 @@ func (uc *UserConversationApplication) GetUserConversationsByUserID(ctx context.
 	}
 	for groupID, group := range groups {
 		groupByID[groupID] = GroupDTO{
-			GroupID:      group.GroupID,
-			GroupName:    group.GroupName,
+			GroupID:     group.GroupID,
+			GroupName:   group.GroupName,
 			AvatarURL:   group.Avatar,
 			Description: group.Description,
 			MemberCount: group.MemberCount,
@@ -289,10 +296,8 @@ func (uc *UserConversationApplication) GetUserConversationsByUserID(ctx context.
 
 		switch conv.ConvType {
 		case domainconversation.PrivateChat:
-			peerID := conv.UserID1
-			if peerID == userID {
-				peerID = conv.UserID2
-			}
+			peerID := peerByConversation[conv.ConversationID]
+			item.ReadWatermark = watermarks[conv.ConversationID]
 			item.TargetID = peerID
 
 			peerUser := userByID[peerID]
@@ -332,7 +337,12 @@ func (uc *UserConversationApplication) GetUserConversationsByUserID(ctx context.
 		items = append(items, item)
 	}
 
-	// 排序
+	sortConversationItems(items)
+	return items, nil
+}
+
+// 复用批量查询得到的最新消息，时间相同时沿用会话 ID 降序。
+func sortConversationItems(items []ConversationItemDTO) {
 	sort.SliceStable(items, func(i, j int) bool {
 		leftTime := int64(0)
 		if items[i].LastMessage != nil {
@@ -347,8 +357,6 @@ func (uc *UserConversationApplication) GetUserConversationsByUserID(ctx context.
 		}
 		return items[i].ConversationID > items[j].ConversationID
 	})
-
-	return items, nil
 }
 
 func unreadCount(lastReadSeq int64, latestSeq int64) int64 {

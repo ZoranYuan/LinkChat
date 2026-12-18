@@ -13,8 +13,8 @@ type PeerUserDTO struct {
 }
 
 type GroupDTO struct {
-	GroupID      string `json:"groupId"`
-	GroupName    string `json:"groupName"`
+	GroupID     string `json:"groupId"`
+	GroupName   string `json:"groupName"`
 	AvatarURL   string `json:"avatar"`
 	Description string `json:"description,omitempty"`
 	MemberCount int    `json:"memberCount,omitempty"`
@@ -31,6 +31,7 @@ type LatestMessageDTO struct {
 }
 
 type ConversationItemDTO struct {
+	ReadWatermark    int64             `json:"readWatermark"` // 私聊对方的最高已读序号，群聊为零。
 	ConversationID   string            `json:"conversationId"`
 	ConversationType int8              `json:"convType"`
 	TargetID         string            `json:"targetId"`
@@ -41,7 +42,7 @@ type ConversationItemDTO struct {
 	LastMessage      *LatestMessageDTO `json:"lastMessage,omitempty"`
 
 	PeerUser *PeerUserDTO `json:"peerUser,omitempty"`
-	Group     *GroupDTO     `json:"group,omitempty"`
+	Group    *GroupDTO    `json:"group,omitempty"`
 
 	IsMuted bool `json:"isMuted"`
 }

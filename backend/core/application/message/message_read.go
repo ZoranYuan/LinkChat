@@ -3,6 +3,7 @@ package message
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"math"
 	"sort"
@@ -289,12 +290,20 @@ func (ma *MessageApplication) findAuthorizedConversation(ctx context.Context, co
 func (ma *MessageApplication) HandleReadMessage(
 	ctx context.Context,
 	userID string,
-	messageID string,
+	conversationID string,
+	lastReadSeq int64,
 ) error {
+	if conversationID == "" || lastReadSeq <= 0 {
+		return errors.New("已读上报参数无效")
+	}
+	if _, err := ma.findAuthorizedConversation(ctx, conversationID, userID); err != nil {
+		return err
+	}
 
 	payload, err := json.Marshal(eventport.ReadReceiptEvent{
-		UserID:    userID,
-		MessageID: messageID,
+		UserID:         userID,
+		ConversationID: conversationID,
+		LastReadSeq:    lastReadSeq,
 	})
 	if err != nil {
 		return err
