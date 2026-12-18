@@ -1,15 +1,33 @@
 <script setup>
-import { X } from "@lucide/vue";
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import MarkdownIt from "markdown-it";
+import { Send, Sparkles, Square, X } from "@lucide/vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { streamGroupAgent } from "../../services/http/api.js";
 
 const props = defineProps({ conversation: { type: Object, default: null } });
 defineEmits(["close"]);
 
-const groupId = computed(() => props.conversation?.group?.groupId || props.conversation?.targetId || "");
+const groupId = computed(
+  () => props.conversation?.group?.groupId || props.conversation?.targetId || "",
+);
 const messages = ref([]);
 const question = ref("");
 const feed = ref(null);
+const thread = ref(null);
+
+watch(
+  thread,
+  (element, _, onCleanup) => {
+    if (!element) return;
+    const observer = new ResizeObserver(() => {
+      if (feed.value) feed.value.scrollTop = feed.value.scrollHeight;
+    });
+    observer.observe(element);
+    onCleanup(() => observer.disconnect());
+  },
+  { flush: "post" },
+);
+
 const isStreaming = ref(false);
 let activeController = null;
 
@@ -19,19 +37,27 @@ const toolLabels = {
   sync_group_messages: "同步群聊消息",
 };
 
-const scrollToBottom = () => {
-  nextTick(() => {
+const markdown = new MarkdownIt({ html: false, breaks: true });
+markdown.disable("image");
+
+watch(
+  () => {
+    const last = messages.value.at(-1);
+    return [last?.content, last?.activity, last?.error, last?.status, last?.tools.length];
+  },
+  () => {
     if (feed.value) feed.value.scrollTop = feed.value.scrollHeight;
-  });
-};
+  },
+  { flush: "post" },
+);
 
 const stopRequest = () => {
   activeController?.abort();
-  activeController = null;
 };
 
 watch(groupId, () => {
   stopRequest();
+  activeController = null;
   messages.value = [];
   isStreaming.value = false;
 });
@@ -41,17 +67,16 @@ onBeforeUnmount(stopRequest);
 const runTask = async (body, prompt) => {
   if (!groupId.value || isStreaming.value) return;
 
-  const assistantMessage = {
+  const assistantMessage = reactive({
     role: "assistant",
     content: "",
     status: "streaming",
     activity: "正在连接群聊助手…",
     error: "",
     tools: [],
-  };
+  });
   if (prompt) messages.value.push({ role: "user", content: prompt });
   messages.value.push(assistantMessage);
-  scrollToBottom();
 
   const controller = new AbortController();
   activeController = controller;
@@ -59,48 +84,51 @@ const runTask = async (body, prompt) => {
   let terminalEventReceived = false;
 
   try {
-    await streamGroupAgent(groupId.value, body, ({ event, data }) => {
-      switch (event) {
-        case "connected":
-          assistantMessage.activity = "助手已连接";
-          break;
-        case "token":
-          assistantMessage.content += String(data.content ?? "");
-          assistantMessage.activity = "";
-          scrollToBottom();
-          break;
-        case "tool_start": {
-          const name = String(data.name ?? "");
-          assistantMessage.tools.push({ name, status: "running" });
-          assistantMessage.activity = `${toolLabels[name] || name || "工具"}中…`;
-          scrollToBottom();
-          break;
+    await streamGroupAgent(
+      groupId.value,
+      body,
+      ({ event, data }) => {
+        switch (event) {
+          case "connected":
+            assistantMessage.activity = "助手已连接";
+            break;
+          case "token":
+            assistantMessage.content += String(data.content ?? "");
+            assistantMessage.activity = "";
+            break;
+          case "tool_start": {
+            const name = String(data.name ?? "");
+            assistantMessage.tools.push({ name, status: "running" });
+            assistantMessage.activity = `${toolLabels[name] || name || "工具"}中…`;
+            break;
+          }
+          case "tool_end": {
+            const name = String(data.name ?? "");
+            const tool = [...assistantMessage.tools]
+              .reverse()
+              .find((item) => item.name === name && item.status === "running");
+            if (tool) tool.status = "done";
+            assistantMessage.activity = "正在整理回答…";
+            break;
+          }
+          case "compress":
+            assistantMessage.activity = "正在整理较早的对话…";
+            break;
+          case "completed":
+            terminalEventReceived = true;
+            assistantMessage.status = "completed";
+            assistantMessage.activity = "";
+            break;
+          case "error":
+            terminalEventReceived = true;
+            assistantMessage.status = "failed";
+            assistantMessage.error = String(data.message ?? "助手处理失败");
+            assistantMessage.activity = "";
+            break;
         }
-        case "tool_end": {
-          const name = String(data.name ?? "");
-          const tool = [...assistantMessage.tools].reverse().find(
-            (item) => item.name === name && item.status === "running",
-          );
-          if (tool) tool.status = "done";
-          assistantMessage.activity = "正在整理回答…";
-          break;
-        }
-        case "compress":
-          assistantMessage.activity = "正在整理较早的对话…";
-          break;
-        case "completed":
-          terminalEventReceived = true;
-          assistantMessage.status = "completed";
-          assistantMessage.activity = "";
-          break;
-        case "error":
-          terminalEventReceived = true;
-          assistantMessage.status = "failed";
-          assistantMessage.error = String(data.message ?? "助手处理失败");
-          assistantMessage.activity = "";
-          break;
-      }
-    }, controller.signal);
+      },
+      controller.signal,
+    );
 
     if (!terminalEventReceived) {
       assistantMessage.status = "interrupted";
@@ -118,9 +146,10 @@ const runTask = async (body, prompt) => {
       assistantMessage.error = error.message || "群聊助手连接失败";
     }
   } finally {
-    if (activeController === controller) activeController = null;
-    isStreaming.value = false;
-    scrollToBottom();
+    if (activeController === controller) {
+      activeController = null;
+      isStreaming.value = false;
+    }
   }
 };
 
@@ -146,47 +175,29 @@ const retryMessage = (message) => {
 </script>
 
 <template>
-  <aside
-    v-if="conversation"
-    class="group-assistant-panel flex min-w-0 flex-col overflow-hidden bg-[var(--im-surface)] text-sm max-[767px]:fixed max-[767px]:inset-0 max-[767px]:z-[46]"
-  >
-    <header class="flex min-h-[68px] items-center gap-3 border-b border-[var(--im-border)] px-4">
-      <span
-        class="grid size-9 place-items-center rounded-xl bg-gradient-to-br from-[var(--im-primary-tint)] to-[var(--im-primary-hover)] text-[var(--im-fs-11)] font-extrabold text-white shadow-[var(--im-shadow-md)]"
-        >AI</span
-      >
-      <div class="min-w-0 flex-1">
-        <strong class="block text-[var(--im-fs-13)] text-[var(--im-text-on-surface)]">群聊助手</strong>
-        <span class="block truncate text-[var(--im-fs-10)] text-[var(--im-text-muted)]">{{ conversation.displayName }}</span>
-      </div>
+  <aside v-if="conversation" class="tg-agent">
+    <header class="tg-agent-head">
+      <Sparkles :size="18" class="tg-agent-ico" />
+      <strong class="truncate">群聊助手</strong>
       <button
-        class="rounded-lg bg-[var(--im-primary-soft)] px-2.5 py-2 text-[var(--im-fs-10)] font-semibold text-[var(--im-primary-hover)] hover:bg-[var(--im-primary-border)] disabled:opacity-50"
         type="button"
+        class="tg-summary-link"
         :disabled="isStreaming || !groupId"
         @click="submitSummary"
       >
         总结未读
       </button>
-      <button
-        class="grid size-9 place-items-center rounded-lg bg-transparent text-[var(--im-text-muted)] hover:bg-[var(--im-primary-softer)] hover:text-[var(--im-primary)]"
-        type="button"
-        title="关闭群聊助手"
-        @click="$emit('close')"
-      >
-        <X :size="18" />
+      <button type="button" class="tg-icon-btn" title="关闭" @click="$emit('close')">
+        <X :size="19" />
       </button>
     </header>
 
-    <div ref="feed" class="min-h-0 flex-1 overflow-y-auto bg-[linear-gradient(180deg,var(--im-surface-subtle)_0%,var(--im-surface-muted)_100%)] p-4">
-      <div v-if="messages.length === 0" class="mx-auto mt-8 flex max-w-[280px] flex-col items-center text-center">
-        <span class="mb-4 grid size-14 place-items-center rounded-[18px] bg-[var(--im-primary-soft)] text-lg font-extrabold text-[var(--im-primary-hover)]">AI</span>
-        <h3 class="m-0 text-[var(--im-fs-15)] font-bold text-[var(--im-text)]">群聊助手</h3>
-        <p class="mb-5 mt-2 text-[var(--im-fs-11)] leading-5 text-[var(--im-text-muted)]">
-          可以总结群聊未读消息，也可以直接询问群聊里讨论过的内容。
-        </p>
+    <div ref="feed" class="tg-agent-feed">
+      <div v-if="messages.length === 0" class="tg-agent-empty">
+        <p>可总结「{{ conversation.displayName }}」的未读消息，或直接检索讨论内容。</p>
         <button
-          class="rounded-full bg-[var(--im-primary-soft)] px-3 py-2 text-[var(--im-fs-11)] font-semibold text-[var(--im-primary-hover)] hover:bg-[var(--im-primary-border)] disabled:opacity-50"
           type="button"
+          class="tg-primary-btn"
           :disabled="isStreaming || !groupId"
           @click="submitSummary"
         >
@@ -194,40 +205,33 @@ const retryMessage = (message) => {
         </button>
       </div>
 
-      <div v-else class="flex flex-col gap-4">
-        <article v-for="(message, index) in messages" :key="index" class="flex flex-col gap-2">
-          <div
-            v-if="message.role === 'user'"
-            class="ml-auto max-w-[88%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-[var(--im-primary)] px-3.5 py-2.5 text-[var(--im-fs-12)] leading-5 text-white"
-          >
+      <div v-else ref="thread" class="tg-agent-thread">
+        <article v-for="(message, index) in messages" :key="index" class="tg-agent-turn">
+          <div v-if="message.role === 'user'" class="tg-agent-user">
             {{ message.content }}
           </div>
-          <div v-else class="max-w-[94%] rounded-2xl rounded-bl-md border border-[var(--im-border)] bg-[var(--im-surface)] px-3.5 py-3 shadow-[var(--im-shadow-sm)]">
-            <div v-if="message.tools.length" class="mb-2 flex flex-wrap gap-1.5">
-              <span
-                v-for="(tool, toolIndex) in message.tools"
-                :key="`${tool.name}-${toolIndex}`"
-                class="rounded-full bg-[var(--im-page)] px-2 py-1 text-[var(--im-fs-9)] text-[var(--im-text-secondary)]"
-              >
-                {{ toolLabels[tool.name] || tool.name }}{{ tool.status === "running" ? "中…" : "· 已结束" }}
+          <div v-else class="tg-agent-bot">
+            <div v-if="message.tools.length" class="tg-tool-tags">
+              <span v-for="(tool, toolIndex) in message.tools" :key="`${tool.name}-${toolIndex}`">
+                {{ toolLabels[tool.name] || tool.name
+                }}{{ tool.status === "running" ? "中…" : " · 完成" }}
               </span>
             </div>
-            <p v-if="message.content" class="m-0 whitespace-pre-wrap break-words text-[var(--im-fs-12)] leading-6 text-[var(--im-text)]">
-              {{ message.content }}
-            </p>
-            <p v-else-if="message.status === 'streaming'" class="m-0 text-[var(--im-fs-11)] leading-5 text-[var(--im-text-muted)]">
+            <div v-if="message.content" class="tg-md" v-html="markdown.render(message.content)" />
+            <p v-else-if="message.status === 'streaming'" class="tg-status">
               {{ message.activity || "正在生成回答…" }}
             </p>
-            <p v-if="message.status === 'streaming' && message.content && message.activity" class="mb-0 mt-2 text-[var(--im-fs-10)] text-[var(--im-text-muted)]">
+            <p
+              v-if="message.status === 'streaming' && message.content && message.activity"
+              class="tg-status"
+            >
               {{ message.activity }}
             </p>
-            <p v-if="message.error" class="mb-0 mt-2 text-[var(--im-fs-10)] leading-5 text-[var(--im-danger)]">
-              {{ message.error }}
-            </p>
+            <p v-if="message.error" class="tg-err">{{ message.error }}</p>
             <button
               v-if="['failed', 'interrupted'].includes(message.status)"
-              class="mt-2 bg-transparent p-0 text-[var(--im-fs-10)] font-semibold text-[var(--im-primary-hover)] hover:underline"
               type="button"
+              class="tg-retry"
               :disabled="isStreaming"
               @click="retryMessage(message)"
             >
@@ -238,37 +242,267 @@ const retryMessage = (message) => {
       </div>
     </div>
 
-    <form class="border-t border-[var(--im-border)] bg-[var(--im-surface)] p-3" @submit.prevent="submitQuestion">
-      <div class="rounded-xl border border-[var(--im-border)] bg-[var(--im-primary-softer)] p-2 focus-within:border-[var(--im-primary-tint)]">
-        <textarea
-          v-model="question"
-          class="max-h-28 min-h-10 w-full resize-none border-0 bg-transparent px-1 py-1.5 text-[var(--im-fs-12)] leading-5 text-[var(--im-text)] outline-none placeholder:text-[var(--im-text-faint)]"
-          rows="2"
-          maxlength="2000"
-          placeholder="问问群聊助手…"
-          :disabled="isStreaming || !groupId"
-          @keydown.enter.exact.prevent="submitQuestion"
-        ></textarea>
-        <div class="flex items-center justify-between gap-3 px-1 pt-1">
-          <span class="text-[var(--im-fs-9)] text-[var(--im-text-faint)]">助手只会读取你有权限访问的群聊消息</span>
-          <button
-            v-if="isStreaming"
-            class="rounded-lg bg-[var(--im-page)] px-3 py-1.5 text-[var(--im-fs-10)] font-semibold text-[var(--im-text-secondary)] hover:bg-[var(--im-border)]"
-            type="button"
-            @click="stopRequest"
-          >
-            停止
-          </button>
-          <button
-            v-else
-            class="rounded-lg bg-[var(--im-primary)] px-3 py-1.5 text-[var(--im-fs-10)] font-semibold text-white hover:bg-[var(--im-primary-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-            type="submit"
-            :disabled="!question.trim() || !groupId"
-          >
-            发送
-          </button>
-        </div>
-      </div>
+    <form class="tg-agent-input" @submit.prevent="submitQuestion">
+      <textarea
+        v-model="question"
+        rows="1"
+        maxlength="2000"
+        placeholder="问问群聊助手..."
+        :disabled="isStreaming || !groupId"
+        @keydown.enter.exact.prevent="submitQuestion"
+      ></textarea>
+      <button
+        v-if="isStreaming"
+        type="button"
+        class="tg-send-btn stop"
+        title="停止"
+        @click="stopRequest"
+      >
+        <Square :size="15" />
+      </button>
+      <button
+        v-else
+        type="submit"
+        class="tg-send-btn"
+        title="发送"
+        :disabled="!question.trim() || !groupId"
+      >
+        <Send :size="18" />
+      </button>
     </form>
   </aside>
 </template>
+
+<style scoped>
+.tg-agent {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--tg-surface);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.tg-agent-head {
+  flex: none;
+  height: var(--tg-header-h);
+  padding: 0 10px 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--tg-border);
+}
+
+.tg-agent-ico {
+  flex: none;
+  color: var(--tg-blue);
+}
+
+.tg-agent-head strong {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--im-fs-15);
+  font-weight: 600;
+}
+
+.tg-summary-link {
+  flex: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: var(--im-fs-12);
+  font-weight: 500;
+  color: var(--tg-blue);
+}
+
+.tg-summary-link:hover:enabled {
+  background: var(--tg-blue-soft);
+}
+
+.tg-icon-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--tg-text-secondary);
+}
+
+.tg-icon-btn:hover {
+  background: var(--tg-surface-hover);
+  color: var(--tg-text);
+}
+
+.tg-agent-feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  background: var(--tg-canvas);
+}
+
+.tg-agent-empty {
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--tg-surface);
+  box-shadow: var(--tg-bubble-shadow);
+  display: grid;
+  gap: 12px;
+}
+
+.tg-agent-empty p {
+  font-size: var(--im-fs-13);
+  color: var(--tg-text-secondary);
+  line-height: 1.5;
+}
+
+.tg-primary-btn {
+  height: 36px;
+  border-radius: 8px;
+  background: var(--tg-blue);
+  color: #ffffff;
+  font-size: var(--im-fs-13);
+  font-weight: 500;
+}
+
+.tg-primary-btn:hover:enabled {
+  background: var(--tg-blue-hover);
+}
+
+.tg-agent-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tg-agent-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tg-agent-user {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 7px 11px;
+  border-radius: 12px 12px 4px 12px;
+  background: var(--tg-bubble-out);
+  box-shadow: var(--tg-bubble-shadow);
+  font-size: var(--im-fs-13);
+  white-space: pre-wrap;
+}
+
+.tg-agent-bot {
+  padding: 10px 12px;
+  border-radius: 12px 12px 12px 4px;
+  background: var(--tg-surface);
+  box-shadow: var(--tg-bubble-shadow);
+}
+
+.tg-tool-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.tg-tool-tags span {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--tg-surface-alt);
+  color: var(--tg-text-secondary);
+  font-size: 11px;
+}
+
+.tg-status {
+  font-size: var(--im-fs-12);
+  color: var(--tg-text-secondary);
+}
+
+.tg-err {
+  margin-top: 6px;
+  font-size: var(--im-fs-12);
+  color: var(--tg-danger);
+}
+
+.tg-retry {
+  margin-top: 6px;
+  font-size: var(--im-fs-12);
+  font-weight: 500;
+  color: var(--tg-blue);
+}
+
+.tg-md {
+  font-size: var(--im-fs-13);
+  line-height: 1.55;
+  color: var(--tg-text);
+}
+
+.tg-md :deep(* + :is(p, ul, ol, pre, blockquote, h1, h2, h3)) {
+  margin-top: 0.6em;
+}
+
+.tg-md :deep(ul) {
+  list-style: disc;
+  padding-left: 1.3em;
+}
+
+.tg-md :deep(ol) {
+  list-style: decimal;
+  padding-left: 1.3em;
+}
+
+.tg-md :deep(code) {
+  background: var(--tg-surface-alt);
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+}
+
+.tg-agent-input {
+  flex: none;
+  min-height: 48px;
+  padding: 6px 8px 6px 14px;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  border-top: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+}
+
+.tg-agent-input textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 100px;
+  padding: 8px 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  font-size: var(--im-fs-14);
+  line-height: 1.4;
+}
+
+.tg-agent-input textarea::placeholder {
+  color: var(--tg-text-muted);
+}
+
+.tg-send-btn {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--tg-blue);
+}
+
+.tg-send-btn:hover:enabled {
+  background: var(--tg-blue-soft);
+}
+
+.tg-send-btn.stop {
+  color: var(--tg-danger);
+}
+</style>
