@@ -1,7 +1,8 @@
 <script setup>
-import { Eye, EyeOff, Globe2, LockKeyhole, MessageCircle, Phone, QrCode } from "@lucide/vue";
+import { Eye, EyeOff } from "@lucide/vue";
 import { computed, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import BrandMark from "../components/chat/BrandMark.vue";
 import { useChatStore } from "../modules/chat/chatStore.js";
 import { messageTips } from "../utils/messageTips.js";
 
@@ -15,7 +16,11 @@ const submitting = ref(false);
 const form = reactive({ account: "", password: "", reconfirmPassword: "", remember: true });
 const errors = reactive({ account: "", password: "", reconfirmPassword: "", submit: "" });
 
-const title = computed(() => (mode.value === "login" ? "欢迎回来" : "创建你的账号"));
+const title = computed(() => (mode.value === "login" ? "登录 LinkChat" : "注册 LinkChat"));
+const subtitle = computed(() =>
+  mode.value === "login" ? "请输入账号和密码以继续使用" : "使用 11 位手机号创建新账号",
+);
+
 const validate = () => {
   errors.account =
     mode.value === "register"
@@ -35,6 +40,7 @@ const validate = () => {
 };
 
 const submit = async () => {
+  if (submitting.value) return;
   if (!validate()) return;
   submitting.value = true;
   try {
@@ -67,264 +73,214 @@ watch(mode, () => {
 </script>
 
 <template>
-  <main
-    class="relative isolate grid min-h-dvh place-items-center overflow-hidden bg-[var(--im-surface-muted)] px-5 py-8 text-sm text-[var(--im-text)]"
-  >
-    <span
-      class="pointer-events-none absolute inset-0 -z-10 opacity-30 bg-[radial-gradient(var(--im-shadow-focus)_1px,transparent_1px)] bg-size-[24px_24px] mask-[linear-gradient(to_bottom,rgba(0,0,0,0.5),transparent_70%)]"
-      aria-hidden="true"
-    ></span>
-    <span
-      class="auth-orb-left pointer-events-none absolute -left-25 top-[12%] -z-10 size-65 rounded-full bg-[rgba(136,111,255,0.13)] blur-[1px]"
-      aria-hidden="true"
-    ></span>
-    <span
-      class="auth-orb-right pointer-events-none absolute -right-22.5 bottom-[5%] -z-10 size-57.5 rounded-full bg-[rgba(191,173,255,0.2)] blur-[1px]"
-      aria-hidden="true"
-    ></span>
-
-    <section
-      class="w-full max-w-105 rounded-3xl border border-[var(--im-border)] bg-[var(--im-surface)]/92 px-10 pb-7.5 pt-9.5 shadow-[0_24px_70px_var(--im-shadow-sm)] backdrop-blur-[18px] max-[520px]:px-5.5 max-[520px]:pb-6.25 max-[520px]:pt-7.5"
-    >
-      <header class="grid justify-items-center text-center">
-        <span
-          class="grid size-13.5 place-items-center rounded-2xl bg-linear-to-br from-[var(--im-primary)] to-[var(--im-primary-hover)] text-white shadow-[var(--im-shadow-md)]"
-        >
-          <MessageCircle :size="25" />
-        </span>
-        <span class="mt-2.75 text-base font-bold tracking-[-0.02em]">LinkChat</span>
-        <span class="mt-7.5 text-[var(--im-fs-10)] font-extrabold tracking-[0.16em] text-[var(--im-primary)]"
-          >ACCOUNT ACCESS</span
-        >
-        <h1 class="mt-2.5 text-[var(--im-fs-29)] font-bold tracking-[-0.04em]">{{ title }}</h1>
-        <p class="mt-2 text-[var(--im-fs-13)] text-[var(--im-text-secondary)]">
-          {{ mode === "login" ? "登录后继续你的对话" : "使用手机号创建一个新账号" }}
-        </p>
-      </header>
-
-      <div
-        class="mt-7 grid grid-cols-2 gap-1 rounded-xl bg-[var(--im-page)] p-1"
-        role="tablist"
-        aria-label="账号操作"
-      >
-        <button
-          :class="
-            mode === 'login'
-              ? 'bg-[var(--im-surface)]! text-[var(--im-primary)]! shadow-[0_5px_13px_var(--im-shadow-sm)]!'
-              : 'text-[var(--im-text-muted)]'
-          "
-          class="min-h-9.5 rounded-lg bg-transparent text-[var(--im-fs-13)] font-semibold transition-[background,box-shadow,color] duration-150 ease-in-out"
-          type="button"
-          role="tab"
-          :aria-selected="mode === 'login'"
-          @click="mode = 'login'"
-        >
-          登录
-        </button>
-        <button
-          :class="
-            mode === 'register'
-              ? 'bg-[var(--im-surface)]! text-[var(--im-primary)]! shadow-[0_5px_13px_var(--im-shadow-sm)]!'
-              : 'text-[var(--im-text-muted)]'
-          "
-          class="min-h-9.5 rounded-lg bg-transparent text-[var(--im-fs-13)] font-semibold transition-[background,box-shadow,color] duration-150 ease-in-out"
-          type="button"
-          role="tab"
-          :aria-selected="mode === 'register'"
-          @click="mode = 'register'"
-        >
-          注册
-        </button>
+  <main class="tg-auth">
+    <form class="tg-auth-box" @submit.prevent="submit">
+      <div class="tg-auth-logo">
+        <BrandMark :size="80" />
       </div>
 
-      <form class="mt-6.25 grid gap-4.25" @submit.prevent="submit">
-        <label class="grid gap-2 text-sm">
-          <span class="text-xs font-semibold text-[var(--im-text-secondary)]">{{
-            mode === "register" ? "手机号" : "手机号或用户名"
-          }}</span>
-          <div
-            :class="{ 'border-[var(--im-danger)]!': errors.account }"
-            class="flex min-h-12.5 items-center gap-2.5 rounded-[11px] border border-[var(--im-border-strong)] bg-[var(--im-surface)] px-3.25 text-[var(--im-text-faint)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--im-primary-tint)] focus-within:ring-4 focus-within:ring-[var(--im-shadow-focus)]"
-          >
-            <Phone :size="18" />
-            <input
-              v-model.trim="form.account"
-              :inputmode="mode === 'register' ? 'tel' : 'text'"
-              :autocomplete="mode === 'register' ? 'tel' : 'username'"
-              :maxlength="mode === 'register' ? 11 : 64"
-              :placeholder="mode === 'register' ? '请输入手机号' : '请输入手机号或用户名'"
-              :aria-invalid="Boolean(errors.account)"
-              class="min-w-0 flex-1 border-0 bg-transparent text-sm text-[var(--im-text)] outline-0 placeholder:text-[var(--im-text-faint)]"
-            />
-          </div>
-          <small v-if="errors.account" class="text-[var(--im-fs-11)] text-[var(--im-danger)]">{{
-            errors.account
-          }}</small>
-        </label>
+      <h1>{{ title }}</h1>
+      <p class="tg-auth-sub">{{ subtitle }}</p>
 
-        <label class="grid gap-2 text-sm">
-          <span class="text-xs font-semibold text-[var(--im-text-secondary)]">密码</span>
-          <div
-            :class="{ 'border-[var(--im-danger)]!': errors.password }"
-            class="flex min-h-12.5 items-center gap-2.5 rounded-[11px] border border-[var(--im-border-strong)] bg-[var(--im-surface)] px-3.25 text-[var(--im-text-faint)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--im-primary-tint)] focus-within:ring-4 focus-within:ring-[var(--im-shadow-focus)]"
-          >
-            <LockKeyhole :size="18" />
-            <input
-              v-model="form.password"
-              :type="showPassword ? 'text' : 'password'"
-              :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
-              placeholder="请输入密码"
-              :aria-invalid="Boolean(errors.password)"
-              class="min-w-0 flex-1 border-0 bg-transparent text-sm text-[var(--im-text)] outline-0 placeholder:text-[var(--im-text-faint)]"
-            />
-            <button
-              class="grid size-7.25 flex-none place-items-center rounded-lg bg-transparent text-[var(--im-text-faint)] transition-colors hover:bg-[var(--im-primary-soft)] hover:text-[var(--im-primary)]"
-              type="button"
-              :title="showPassword ? '隐藏密码' : '显示密码'"
-              @click="showPassword = !showPassword"
-            >
-              <EyeOff v-if="showPassword" :size="18" />
-              <Eye v-else :size="18" />
-            </button>
-          </div>
-          <small v-if="errors.password" class="text-[var(--im-fs-11)] text-[var(--im-danger)]">{{
-            errors.password
-          }}</small>
-        </label>
+      <div class="tg-field">
+        <input
+          v-model.trim="form.account"
+          :type="mode === 'login' ? 'text' : 'tel'"
+          autocomplete="username"
+          :aria-label="mode === 'login' ? '手机号或用户名' : '手机号'"
+          :placeholder="mode === 'login' ? '手机号或用户名' : '11 位手机号'"
+        />
+        <p v-if="errors.account" class="tg-err">{{ errors.account }}</p>
+      </div>
 
-        <label v-if="mode === 'register'" class="grid gap-2 text-sm">
-          <span class="text-xs font-semibold text-[var(--im-text-secondary)]">确认密码</span>
-          <div
-            :class="{ 'border-[var(--im-danger)]!': errors.reconfirmPassword }"
-            class="flex min-h-12.5 items-center gap-2.5 rounded-[11px] border border-[var(--im-border-strong)] bg-[var(--im-surface)] px-3.25 text-[var(--im-text-faint)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--im-primary-tint)] focus-within:ring-4 focus-within:ring-[var(--im-shadow-focus)]"
-          >
-            <LockKeyhole :size="18" />
-            <input
-              v-model="form.reconfirmPassword"
-              :type="showPassword ? 'text' : 'password'"
-              autocomplete="new-password"
-              placeholder="请再次输入密码"
-              :aria-invalid="Boolean(errors.reconfirmPassword)"
-              class="min-w-0 flex-1 border-0 bg-transparent text-sm text-[var(--im-text)] outline-0 placeholder:text-[var(--im-text-faint)]"
-            />
-          </div>
-          <small v-if="errors.reconfirmPassword" class="text-[var(--im-fs-11)] text-[var(--im-danger)]">{{
-            errors.reconfirmPassword
-          }}</small>
-        </label>
-
-        <div
-          v-if="mode === 'login'"
-          class="flex items-center justify-between text-xs text-[var(--im-text-secondary)]"
-        >
-          <label class="flex items-center gap-1.75"
-            ><input v-model="form.remember" type="checkbox" class="size-3.75 accent-[var(--im-primary)]" />
-            <span>记住我</span></label
-          >
+      <div class="tg-field">
+        <div class="tg-pwd">
+          <input
+            v-model="form.password"
+            :type="showPassword ? 'text' : 'password'"
+            :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
+            aria-label="密码"
+            placeholder="密码"
+          />
           <button
             type="button"
-            class="bg-transparent font-semibold text-[var(--im-primary)]"
-            @click="messageTips.info('暂未提供找回密码接口')"
+            class="tg-eye"
+            :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+            @click="showPassword = !showPassword"
           >
-            忘记密码?
+            <component :is="showPassword ? EyeOff : Eye" :size="17" />
           </button>
         </div>
+        <p v-if="errors.password" class="tg-err">{{ errors.password }}</p>
+      </div>
 
-        <button
-          class="auth-simple-submit relative z-0 min-h-12.5 rounded-[11px] bg-transparent text-[var(--im-fs-13)] font-bold text-white isolate"
-          type="submit"
-          :disabled="submitting"
-        >
-          {{ submitting ? "正在提交..." : mode === "login" ? "登录" : "注册" }}
-        </button>
-      </form>
+      <div v-if="mode === 'register'" class="tg-field">
+        <input
+          v-model="form.reconfirmPassword"
+          :type="showPassword ? 'text' : 'password'"
+          autocomplete="new-password"
+          aria-label="确认密码"
+          placeholder="确认密码"
+        />
+        <p v-if="errors.reconfirmPassword" class="tg-err">{{ errors.reconfirmPassword }}</p>
+      </div>
 
-      <div
-        class="mt-6.75 flex items-center gap-2.75 text-[var(--im-fs-11)] text-[var(--im-text-faint)] before:h-px before:flex-1 before:bg-[var(--im-border-strong)] before:content-[''] after:h-px after:flex-1 after:bg-[var(--im-border-strong)] after:content-['']"
+      <label v-if="mode === 'login'" class="tg-check">
+        <input v-model="form.remember" type="checkbox" />
+        <span>保持登录状态</span>
+      </label>
+
+      <p v-if="errors.submit" role="alert" class="tg-err">{{ errors.submit }}</p>
+
+      <button class="tg-submit" type="submit" :disabled="submitting">
+        {{ submitting ? "请稍候…" : mode === "login" ? "下一步" : "创建账号" }}
+      </button>
+
+      <button
+        type="button"
+        class="tg-switch"
+        :disabled="submitting"
+        @click="mode = mode === 'login' ? 'register' : 'login'"
       >
-        <span>其他登录方式</span>
-      </div>
-      <div class="mt-3.75 flex justify-center gap-2.5">
-        <button
-          class="grid size-10 place-items-center rounded-[10px] border border-[var(--im-border-strong)] bg-[var(--im-surface)] text-[var(--im-text-muted)] transition-[border-color,color,transform] duration-150 hover:-translate-y-0.5 hover:border-[var(--im-primary-border)] hover:text-[var(--im-primary)]"
-          type="button"
-          title="微信登录"
-          @click="messageTips.info('暂未提供第三方登录接口')"
-        >
-          <MessageCircle :size="18" />
-        </button>
-        <button
-          class="grid size-10 place-items-center rounded-[10px] border border-[var(--im-border-strong)] bg-[var(--im-surface)] text-[var(--im-text-muted)] transition-[border-color,color,transform] duration-150 hover:-translate-y-0.5 hover:border-[var(--im-primary-border)] hover:text-[var(--im-primary)]"
-          type="button"
-          title="GitHub 登录"
-          @click="messageTips.info('暂未提供第三方登录接口')"
-        >
-          <Globe2 :size="18" />
-        </button>
-        <button
-          class="grid size-10 place-items-center rounded-[10px] border border-[var(--im-border-strong)] bg-[var(--im-surface)] text-[var(--im-text-muted)] transition-[border-color,color,transform] duration-150 hover:-translate-y-0.5 hover:border-[var(--im-primary-border)] hover:text-[var(--im-primary)]"
-          type="button"
-          title="扫码登录"
-          @click="messageTips.info('暂未提供扫码登录接口')"
-        >
-          <QrCode :size="18" />
-        </button>
-      </div>
-
-      <p class="mt-6 text-center text-xs text-[var(--im-text-muted)]">
-        {{ mode === "login" ? "还没有账号？" : "已有账号？" }}
-        <button
-          type="button"
-          class="bg-transparent font-semibold text-[var(--im-primary)]"
-          @click="mode = mode === 'login' ? 'register' : 'login'"
-        >
-          {{ mode === "login" ? "立即注册" : "返回登录" }}
-        </button>
-      </p>
-    </section>
+        {{ mode === "login" ? "还没有账号？创建新账号" : "已有账号？返回登录" }}
+      </button>
+    </form>
   </main>
 </template>
 
 <style scoped>
-@keyframes auth-orb-drift {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-
-  50% {
-    transform: translate3d(12px, -18px, 0);
-  }
+.tg-auth {
+  width: 100vw;
+  height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--tg-surface);
+  overflow: auto;
 }
 
-.auth-orb-left {
-  animation: auth-orb-drift 8s ease-in-out infinite;
+.tg-auth-box {
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
 }
 
-.auth-orb-right {
-  animation: auth-orb-drift 10s ease-in-out -2s infinite reverse;
+.tg-auth-logo {
+  margin-bottom: 24px;
 }
 
-.auth-simple-submit::before {
+h1 {
+  font-size: var(--im-fs-24);
+  font-weight: 600;
+  color: var(--tg-text);
+  text-align: center;
+}
+
+.tg-auth-sub {
+  margin: 8px 0 28px;
+  font-size: var(--im-fs-14);
+  color: var(--tg-text-secondary);
+  text-align: center;
+}
+
+.tg-field {
+  width: 100%;
+  margin-bottom: 14px;
+}
+
+.tg-field input {
+  display: block;
+  width: 100%;
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--tg-border-strong);
+  background: var(--tg-surface);
+  color: var(--tg-text);
+  font-size: var(--im-fs-15);
+  outline: 0;
+}
+
+.tg-field input::placeholder {
+  color: var(--tg-text-muted);
+}
+
+.tg-field input:focus {
+  border-color: var(--tg-blue);
+  box-shadow: 0 0 0 1px var(--tg-blue);
+}
+
+.tg-pwd {
+  position: relative;
+}
+
+.tg-pwd input {
+  padding-right: 44px;
+}
+
+.tg-eye {
   position: absolute;
-  z-index: -1;
-  inset: 0;
-  border-radius: inherit;
-  background: linear-gradient(135deg, var(--im-primary), var(--im-primary-hover));
-  box-shadow: 0 13px 25px var(--im-shadow-focus);
-  content: "";
-  pointer-events: none;
-  transition:
-    transform 180ms ease,
-    box-shadow 180ms ease;
+  right: 4px;
+  top: 4px;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--tg-text-secondary);
 }
 
-.auth-simple-submit:hover:not(:disabled)::before {
-  box-shadow: 0 18px 32px var(--im-shadow-focus);
-  transform: scale(1.1);
+.tg-eye:hover {
+  color: var(--tg-text);
 }
 
-.auth-simple-submit:active:not(:disabled)::before {
-  transform: scale(0.99);
+.tg-check {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 10px;
+  font-size: var(--im-fs-14);
+  color: var(--tg-text);
+  accent-color: var(--tg-blue);
+  cursor: pointer;
+}
+
+.tg-err {
+  width: 100%;
+  margin-top: 5px;
+  font-size: var(--im-fs-12);
+  color: var(--tg-danger);
+}
+
+.tg-submit {
+  width: 100%;
+  height: 46px;
+  margin-top: 10px;
+  border-radius: 10px;
+  background: var(--tg-blue);
+  color: #ffffff;
+  font-size: var(--im-fs-15);
+  font-weight: 500;
+}
+
+.tg-submit:hover:enabled {
+  background: var(--tg-blue-hover);
+}
+
+.tg-switch {
+  margin-top: 16px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 8px;
+  font-size: var(--im-fs-14);
+  font-weight: 500;
+  color: var(--tg-blue);
+}
+
+.tg-switch:hover {
+  background: var(--tg-blue-soft);
 }
 </style>

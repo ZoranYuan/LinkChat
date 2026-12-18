@@ -1,13 +1,10 @@
 <script setup>
-import { Check, LoaderCircle, LogOut, Pencil, X } from "@lucide/vue";
+import { LoaderCircle, LogOut, Moon, Palette, ShieldCheck, Sun, UserRound } from "@lucide/vue";
 import { computed, reactive, ref, watch } from "vue";
-import { ElSlider } from "element-plus";
-import {
-  useFontScale,
-  FONT_SCALE_MIN,
-  FONT_SCALE_MAX,
-  FONT_SCALE_STEP,
-} from "../../composables/useFontScale.js";
+import { FONT_SCALE_MAX, FONT_SCALE_MIN, useFontScale } from "../../composables/useFontScale.js";
+import { useTheme } from "../../composables/useTheme.js";
+import { messageTips } from "../../utils/messageTips.js";
+import AppAvatar from "./AppAvatar.vue";
 
 const props = defineProps({
   currentUser: { type: Object, required: true },
@@ -15,10 +12,30 @@ const props = defineProps({
 });
 const emit = defineEmits(["logout"]);
 
-const editing = ref(false);
+const activeNav = ref("profile");
 const saving = ref(false);
 const errorMessage = ref("");
 const form = reactive({ username: "", nickName: "", avatar: "" });
+
+const sectionProfile = ref(null);
+const sectionAppearance = ref(null);
+const sectionSecurity = ref(null);
+
+const navItems = [
+  ["profile", "个人资料", UserRound],
+  ["appearance", "外观与显示", Palette],
+  ["security", "账号与退出", ShieldCheck],
+];
+
+const scrollToSection = (id) => {
+  activeNav.value = id;
+  const map = {
+    profile: sectionProfile.value,
+    appearance: sectionAppearance.value,
+    security: sectionSecurity.value,
+  };
+  map[id]?.scrollIntoView({ behavior: "smooth", block: "start" });
+};
 
 const syncForm = (user) => {
   form.username = user?.username || "";
@@ -28,41 +45,32 @@ const syncForm = (user) => {
 
 watch(
   () => props.currentUser,
-  (user) => {
-    if (!editing.value) syncForm(user);
-  },
+  (user) => syncForm(user),
   { immediate: true },
 );
 
 const { fontScale, setScale } = useFontScale();
-const sliderValue = computed({
-  get: () => fontScale.value,
-  set: (v) => setScale(Number(v)),
-});
-const fontMarks = {
-  [FONT_SCALE_MIN]: "小",
-  1: "标准",
-  [FONT_SCALE_MAX]: "大",
-};
+const { theme, setTheme } = useTheme();
+
+const sizes = [
+  ["小", FONT_SCALE_MIN],
+  ["标准", 1],
+  ["大", FONT_SCALE_MAX],
+];
+
+const selectedScale = computed(() =>
+  sizes.reduce(
+    (closest, item) =>
+      Math.abs(item[1] - fontScale.value) < Math.abs(closest - fontScale.value) ? item[1] : closest,
+    1,
+  ),
+);
 
 const isDirty = computed(
   () =>
-    form.username !== (props.currentUser.username || "") ||
-    form.nickName !== (props.currentUser.nickName || "") ||
-    form.avatar !== (props.currentUser.avatar || ""),
+    form.username.trim() !== (props.currentUser.username || "") ||
+    form.nickName.trim() !== (props.currentUser.nickName || ""),
 );
-
-const startEditing = () => {
-  syncForm(props.currentUser);
-  errorMessage.value = "";
-  editing.value = true;
-};
-
-const cancelEditing = () => {
-  syncForm(props.currentUser);
-  errorMessage.value = "";
-  editing.value = false;
-};
 
 const submit = async () => {
   if (!isDirty.value || saving.value) return;
@@ -74,7 +82,7 @@ const submit = async () => {
       nickName: form.nickName.trim(),
       avatar: form.avatar.trim(),
     });
-    editing.value = false;
+    messageTips.success("资料已保存");
   } catch (error) {
     errorMessage.value = error?.message || "资料保存失败";
   } finally {
@@ -84,138 +92,335 @@ const submit = async () => {
 </script>
 
 <template>
-  <section class="flex h-full min-w-0 flex-col bg-[var(--im-surface)] text-sm">
-    <header class="px-5 pb-4 pt-6">
-      <p class="mb-1 text-[var(--im-fs-10)] font-bold tracking-[0.16em] text-[var(--im-primary)]">ACCOUNT</p>
-      <h1 class="m-0 text-[var(--im-fs-22)] font-bold tracking-[-0.03em] text-[var(--im-text)]">我的</h1>
-    </header>
-    <div class="min-h-0 flex-1 overflow-y-auto px-5 pb-5">
-      <div
-        class="relative grid justify-items-center rounded-2xl border border-[var(--im-border-soft)] bg-gradient-to-b from-[var(--im-primary-softer)] to-white px-5 py-7 text-center"
-      >
+  <section class="tg-settings">
+    <aside class="tg-settings-nav">
+      <header class="tg-nav-head">
+        <h1>设置</h1>
+      </header>
+      <nav aria-label="设置分类">
         <button
-          v-if="!editing"
-          class="absolute right-3 top-3 grid size-8 place-items-center rounded-lg bg-[var(--im-surface)] text-[var(--im-text-secondary)] shadow-sm transition-colors hover:text-[var(--im-primary)]"
+          v-for="[id, label, icon] in navItems"
+          :key="id"
           type="button"
-          title="编辑资料"
-          @click="startEditing"
+          :class="{ active: activeNav === id }"
+          @click="scrollToSection(id)"
         >
-          <Pencil :size="15" />
+          <component :is="icon" :size="18" :stroke-width="1.75" />
+          <span>{{ label }}</span>
         </button>
-        <span
-          class="grid size-20 place-items-center overflow-hidden rounded-3xl text-2xl font-bold text-white shadow-[var(--im-shadow-md)]"
-          :style="{ backgroundColor: currentUser.avatarColor || 'var(--im-primary)' }"
-        >
-          <img
-            v-if="currentUser.avatar"
-            class="size-full object-cover"
-            :src="currentUser.avatar"
-            :alt="currentUser.nickName || currentUser.username"
-          />
-          <span v-else>{{
-            (currentUser.nickName || currentUser.name || currentUser.username || "我").slice(0, 1)
-          }}</span>
-        </span>
-        <h2 class="mt-4 text-lg font-bold text-[var(--im-text)]">
-          {{ currentUser.nickName || currentUser.name || currentUser.username || "IM 用户" }}
-        </h2>
-        <p class="mt-1 text-xs text-[var(--im-text-faint)]">
-          @{{ currentUser.username || currentUser.userId || "user" }}
-        </p>
-        <span
-          class="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--im-success-soft)] px-2.5 py-1 text-[var(--im-fs-11)] font-semibold text-[var(--im-success)]"
-          ><i class="size-1.5 rounded-full bg-[var(--im-success)]"></i>在线</span
-        >
-      </div>
+      </nav>
+    </aside>
 
-      <section
-        class="mt-4 rounded-xl border border-[var(--im-border-soft)] bg-[var(--im-surface)] p-4"
-        aria-label="显示偏好"
-      >
-        <div class="mb-4 flex items-center gap-2">
-          <span class="grid size-7 place-items-center rounded-lg bg-[var(--im-primary-soft)] text-[var(--im-primary)]">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V4h16v3M9 20h6M12 4v16" /></svg>
-          </span>
-          <h3 class="m-0 text-[var(--im-fs-13)] font-semibold text-[var(--im-text-strong)]">显示偏好</h3>
-        </div>
-        <div class="grid grid-cols-[auto_1fr] items-center gap-4">
-          <span class="whitespace-nowrap text-[var(--im-fs-12)] text-[var(--im-text-secondary)]">字体大小</span>
-          <div class="min-w-0 pt-5">
-            <ElSlider
-              v-model="sliderValue"
-              class="font-size-slider"
-              :min="FONT_SCALE_MIN"
-              :max="FONT_SCALE_MAX"
-              :step="FONT_SCALE_STEP"
-              :marks="fontMarks"
-              :show-tooltip="false"
+    <div class="tg-settings-main">
+      <div class="tg-settings-inner">
+        <section ref="sectionProfile" class="tg-card">
+          <div class="tg-card-head">个人资料</div>
+          <div class="tg-user-row">
+            <AppAvatar
+              :size="56"
+              :uid="currentUser.userId"
+              :name="currentUser.nickName || currentUser.name || currentUser.username"
+              :src="currentUser.avatar"
             />
+            <div class="tg-user-meta">
+              <strong class="truncate">
+                {{ currentUser.nickName || currentUser.name || currentUser.username }}
+              </strong>
+              <span class="truncate">{{ currentUser.username || currentUser.userId }}</span>
+            </div>
           </div>
-        </div>
-      </section>
 
-      <form
-        v-if="editing"
-        class="mt-4 grid gap-3 rounded-xl border border-[var(--im-border-soft)] bg-[var(--im-surface)] p-4"
-        @submit.prevent="submit"
-      >
-        <label class="grid gap-1.5 text-[var(--im-fs-11)] font-semibold text-[var(--im-text-secondary)]"
-          >用户名
-          <input
-            v-model="form.username"
-            maxlength="16"
-            autocomplete="username"
-            class="h-10 rounded-lg border border-[var(--im-border)] bg-[var(--im-surface-subtle)] px-3 text-sm text-[var(--im-text-strong)] outline-none transition-colors focus:border-[var(--im-primary-tint)]"
-          />
-        </label>
-        <label class="grid gap-1.5 text-[var(--im-fs-11)] font-semibold text-[var(--im-text-secondary)]"
-          >昵称
-          <input
-            v-model="form.nickName"
-            maxlength="64"
-            autocomplete="nickname"
-            class="h-10 rounded-lg border border-[var(--im-border)] bg-[var(--im-surface-subtle)] px-3 text-sm text-[var(--im-text-strong)] outline-none transition-colors focus:border-[var(--im-primary-tint)]"
-          />
-        </label>
-        <label class="grid gap-1.5 text-[var(--im-fs-11)] font-semibold text-[var(--im-text-secondary)]"
-          >头像地址
-          <input
-            v-model="form.avatar"
-            maxlength="100"
-            inputmode="url"
-            class="h-10 rounded-lg border border-[var(--im-border)] bg-[var(--im-surface-subtle)] px-3 text-sm text-[var(--im-text-strong)] outline-none transition-colors focus:border-[var(--im-primary-tint)]"
-          />
-        </label>
-        <p v-if="errorMessage" class="m-0 text-[var(--im-fs-11)] text-[var(--im-danger)]">{{ errorMessage }}</p>
-        <div class="flex justify-end gap-2">
-          <button
-            class="grid size-9 place-items-center rounded-lg border border-[var(--im-border)] bg-[var(--im-surface)] text-[var(--im-text-secondary)] hover:bg-[var(--im-primary-softer)]"
-            type="button"
-            title="取消编辑"
-            :disabled="saving"
-            @click="cancelEditing"
-          >
-            <X :size="16" />
-          </button>
-          <button
-            class="grid size-9 place-items-center rounded-lg bg-[var(--im-primary)] text-white hover:bg-[var(--im-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-            type="submit"
-            title="保存资料"
-            :disabled="!isDirty || saving"
-          >
-            <LoaderCircle v-if="saving" class="animate-spin" :size="16" />
-            <Check v-else :size="16" />
-          </button>
-        </div>
-      </form>
+          <form class="tg-form" @submit.prevent="submit">
+            <label class="tg-input-row">
+              <span>昵称</span>
+              <input v-model="form.nickName" maxlength="64" autocomplete="nickname" />
+            </label>
+            <label class="tg-input-row">
+              <span>用户名</span>
+              <input v-model="form.username" maxlength="16" autocomplete="username" />
+            </label>
+            <p v-if="errorMessage" class="tg-err">{{ errorMessage }}</p>
+            <div class="tg-form-foot">
+              <button type="submit" class="tg-save-btn" :disabled="!isDirty || saving">
+                <LoaderCircle v-if="saving" class="animate-spin" :size="15" />
+                <span v-else>保存修改</span>
+              </button>
+            </div>
+          </form>
+        </section>
 
-      <button
-        class="mt-5 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-[var(--im-danger)] bg-[var(--im-danger-soft)] text-xs font-semibold text-[var(--im-danger)] transition-colors hover:bg-[var(--im-danger-soft)]"
-        type="button"
-        @click="$emit('logout')"
-      >
-        <LogOut :size="18" />退出登录
-      </button>
+        <section ref="sectionAppearance" class="tg-card">
+          <div class="tg-card-head">外观与显示</div>
+          <div class="tg-opt-row">
+            <span>主题</span>
+            <div class="tg-seg">
+              <button type="button" :aria-pressed="theme === 'light'" @click="setTheme('light')">
+                <Sun :size="14" />浅色
+              </button>
+              <button type="button" :aria-pressed="theme === 'dark'" @click="setTheme('dark')">
+                <Moon :size="14" />夜间
+              </button>
+            </div>
+          </div>
+          <div class="tg-opt-row">
+            <span>字体大小</span>
+            <div class="tg-seg">
+              <button
+                v-for="[label, value] in sizes"
+                :key="label"
+                type="button"
+                :aria-pressed="selectedScale === value"
+                @click="setScale(value)"
+              >
+                {{ label }}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section ref="sectionSecurity" class="tg-card">
+          <div class="tg-card-head">账号</div>
+          <button type="button" class="tg-logout-row" @click="emit('logout')">
+            <LogOut :size="17" :stroke-width="1.75" />
+            <span>退出登录</span>
+          </button>
+        </section>
+      </div>
     </div>
   </section>
 </template>
+
+<style scoped>
+.tg-settings {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  background: var(--tg-band);
+}
+
+.tg-settings-nav {
+  flex: 0 0 240px;
+  width: 240px;
+  height: 100%;
+  background: var(--tg-surface);
+  border-right: 1px solid var(--tg-border);
+}
+
+.tg-nav-head {
+  height: var(--tg-header-h);
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--tg-border);
+}
+
+.tg-nav-head h1 {
+  font-size: var(--im-fs-16);
+  font-weight: 600;
+}
+
+.tg-settings-nav nav {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tg-settings-nav button {
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--im-fs-14);
+  color: var(--tg-text);
+}
+
+.tg-settings-nav button:hover {
+  background: var(--tg-surface-hover);
+}
+
+.tg-settings-nav button.active {
+  background: var(--tg-blue);
+  color: #ffffff;
+}
+
+.tg-settings-main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+}
+
+.tg-settings-inner {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 24px 20px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tg-card {
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.tg-card-head {
+  padding: 12px 18px 8px;
+  font-size: var(--im-fs-13);
+  font-weight: 600;
+  color: var(--tg-blue);
+}
+
+.tg-user-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 6px 18px 16px;
+  border-bottom: 1px solid var(--tg-border);
+}
+
+.tg-user-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tg-user-meta strong {
+  font-size: var(--im-fs-16);
+  font-weight: 600;
+}
+
+.tg-user-meta span {
+  font-size: var(--im-fs-13);
+  color: var(--tg-text-secondary);
+}
+
+.tg-form {
+  padding: 12px 18px 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.tg-input-row {
+  display: grid;
+  gap: 5px;
+}
+
+.tg-input-row span {
+  font-size: var(--im-fs-12);
+  color: var(--tg-text-secondary);
+}
+
+.tg-input-row input {
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--tg-border-strong);
+  background: var(--tg-surface);
+  color: var(--tg-text);
+  font-size: var(--im-fs-14);
+  outline: 0;
+}
+
+.tg-input-row input:focus {
+  border-color: var(--tg-blue);
+}
+
+.tg-err {
+  font-size: var(--im-fs-12);
+  color: var(--tg-danger);
+}
+
+.tg-form-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.tg-save-btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 8px;
+  background: var(--tg-blue);
+  color: #ffffff;
+  font-size: var(--im-fs-13);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tg-save-btn:hover:enabled {
+  background: var(--tg-blue-hover);
+}
+
+.tg-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  font-size: var(--im-fs-14);
+}
+
+.tg-opt-row + .tg-opt-row {
+  border-top: 1px solid var(--tg-border);
+}
+
+.tg-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--tg-surface-alt);
+}
+
+.tg-seg button {
+  min-width: 56px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: var(--im-fs-13);
+  color: var(--tg-text-secondary);
+}
+
+.tg-seg button[aria-pressed="true"] {
+  background: var(--tg-surface);
+  color: var(--tg-blue);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.tg-logout-row {
+  width: 100%;
+  height: 46px;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--im-fs-14);
+  font-weight: 500;
+  color: var(--tg-danger);
+}
+
+.tg-logout-row:hover {
+  background: var(--tg-danger-soft);
+}
+
+@media (max-width: 820px) {
+  .tg-settings-nav {
+    display: none;
+  }
+}
+</style>

@@ -2,23 +2,19 @@ import { ElMessage } from "element-plus";
 import "element-plus/es/components/message/style/css";
 
 function normalizeOptions(input, fallbackType = "info") {
-  if (typeof input === "string") {
-    return {
-      message: input,
-      type: fallbackType,
-    };
-  }
+  if (typeof input === "string") input = { message: input };
 
   const {
     title = "",
     message = "",
-    duration = 3000,
+    duration = fallbackType === "error" ? 4000 : 3000,
     grouping = true,
     type = fallbackType,
   } = input || {};
 
   return {
-    message: title && message ? `${title}：${message}` : title || message,
+    appendTo: document.getElementById("message-host") || document.body,
+    message: title && message && title !== message ? `${title}：${message}` : title || message,
     type,
     duration,
     grouping,
