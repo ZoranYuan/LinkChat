@@ -40,6 +40,22 @@ func (fr *FriendRepository) Create(domains []domainfriend.Friend) error {
 	})
 }
 
+// DeletePair 在调用方事务内仅删除正常好友。零行表示已删除，允许重试缓存失效。
+func (fr *FriendRepository) DeletePair(ctx context.Context, userID, friendID string) error {
+	result := fr.db.WithContext(ctx).
+		Where("status = ?", int(domainfriend.StatusFriend)).
+		Where("((user_id = ? AND friend_user_id = ?) OR (user_id = ? AND friend_user_id = ?))",
+			userID, friendID, friendID, userID).
+		Delete(&FriendModel{})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 0 && result.RowsAffected != 2 {
+		return domainfriend.ErrNotFriends
+	}
+	return nil
+}
+
 func (fr *FriendRepository) GetUserFriendList(userID string, status int) ([]domainfriend.Friend, error) {
 	var m []FriendModel
 

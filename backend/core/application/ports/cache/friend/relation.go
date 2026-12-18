@@ -11,8 +11,10 @@ type Relation struct {
 	Remarks string `json:"remarks"`
 }
 
-type RelationCache interface {
+type FriendRelationCache interface {
+	Version(ctx context.Context, a, b string) (string, error)
 	Get(ctx context.Context, userID, friendUserID string) (*Relation, bool, error)
-	Set(ctx context.Context, userID, friendUserID string, relation *Relation, ttl time.Duration) error
+	Set(ctx context.Context, userID, friendUserID string, relation *Relation, ttl time.Duration, version string) error
+	// Delete 通过一次 Pipeline 清理双向好友关系缓存。
 	Delete(ctx context.Context, userID, friendUserID string) error
 }

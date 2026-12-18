@@ -22,17 +22,23 @@ import (
 )
 
 type FriendApplication struct {
-	friendRepository domainfriend.FriendRepository
-	userRepository   domainuser.UserRepository
+	txManager           transaction.Manager
+	friendRelationCache friendcache.FriendRelationCache
+	friendRepository    domainfriend.FriendRepository
+	userRepository      domainuser.UserRepository
 }
 
 func NewFriendApplication(
 	friendRepository domainfriend.FriendRepository,
 	userRepository domainuser.UserRepository,
+	txManager transaction.Manager,
+	friendRelationCache friendcache.FriendRelationCache,
 ) *FriendApplication {
 	return &FriendApplication{
-		friendRepository: friendRepository,
-		userRepository:   userRepository,
+		txManager:           txManager,
+		friendRelationCache: friendRelationCache,
+		friendRepository:    friendRepository,
+		userRepository:      userRepository,
 	}
 }
 
@@ -99,8 +105,7 @@ type FriendRequestApplication struct {
 	userRepository          domainuser.UserRepository
 	messageRepository       domainmessage.MessageRepository
 	friendRepository        domainfriend.FriendRepository
-	friendRelationCache     friendcache.RelationCache
-	friendRelationCacheTTL  time.Duration
+	friendRelationCache     friendcache.FriendRelationCache
 	conversationRepository  domainconversation.ConversationRepository
 	conversationApplication *conversationapp.ConversationApplication
 	userConvRepository      domainconversation.UserConversationRepository
@@ -118,9 +123,8 @@ func NewFriendRequestApplication(
 	friendRepository domainfriend.FriendRepository,
 	txManager transaction.Manager,
 	idGenerator idport.Generator,
-	friendRelationCache friendcache.RelationCache,
+	friendRelationCache friendcache.FriendRelationCache,
 	config configs.FriendConfig,
-	friendRelationCacheTTL time.Duration,
 ) *FriendRequestApplication {
 	return &FriendRequestApplication{
 		config:                  config,
@@ -133,7 +137,6 @@ func NewFriendRequestApplication(
 		txManager:               txManager,
 		idGenerator:             idGenerator,
 		friendRelationCache:     friendRelationCache,
-		friendRelationCacheTTL:  friendRelationCacheTTL,
 	}
 }
 
@@ -529,45 +532,39 @@ func (fa *FriendRequestApplication) acceptFriendRequest(
 	}); err != nil {
 		return ErrOperationFailed
 	}
-	fa.cacheAcceptedFriendRelations(ctx, record.ApplicantUserID, record.PeerUserID)
+	invalidateFriend(ctx, fa.friendRelationCache, record.ApplicantUserID, record.PeerUserID)
 
 	fa.conversationApplication.CacheConversationInfo(ctx, conv)
-	if fa.userDelivery != nil {
-		for _, message := range messages {
-			receiverID := record.ApplicantUserID
-			if message.SenderID == record.ApplicantUserID {
-				receiverID = record.PeerUserID
-			}
-			event := eventport.MessagePushEvent{
-				MessageID: message.MessageID, ConversationID: conv.ConversationID,
-				SenderID: message.SenderID, RecvID: receiverID, Seq: message.Seq,
-				ConvType: domainconversation.PrivateChat, MessageType: int(message.Type),
-				Content: message.Content, SendTime: message.SendTime,
-			}
-			for _, userID := range []string{record.ApplicantUserID, record.PeerUserID} {
-				if err := fa.userDelivery.DeliverMessageToUser(userID, event); err != nil {
-					log.Printf("推送好友初始消息失败：message=%s user=%s error=%v", message.MessageID, userID, err)
-				}
-			}
-		}
-	}
+	fa.deliverAcceptedRequest(record, conv.ConversationID, messages)
 	return nil
 }
 
-func (fa *FriendRequestApplication) cacheAcceptedFriendRelations(ctx context.Context, firstUserID, secondUserID string) {
-	if fa.friendRelationCache == nil {
+// 同意方通过 HTTP 成功回调刷新列表，仅申请方需要会话创建通知。初始消息仍发给双方。
+func (fa *FriendRequestApplication) deliverAcceptedRequest(record *domainfriend.FriendRequest, conversationID string, messages []*domainmessage.Message) {
+	if fa.userDelivery == nil {
 		return
 	}
-	relation := &friendcache.Relation{Exists: true, Status: int(domainfriend.StatusFriend), Remarks: ""}
-	ttl := fa.friendRelationCacheTTL
-	if ttl <= 0 {
-		return
+	notice := eventport.ConversationCreatedEvent{ConversationID: conversationID}
+	if err := fa.userDelivery.DeliverConversationCreated(record.ApplicantUserID, notice); err != nil {
+		log.Printf("推送会话创建通知失败 conversation=%s user=%s err=%v", conversationID, record.ApplicantUserID, err)
 	}
-	if err := fa.friendRelationCache.Set(ctx, firstUserID, secondUserID, relation, ttl); err != nil {
-		log.Printf("缓存好友关系失败：user=%s friend=%s error=%v", firstUserID, secondUserID, err)
-	}
-	if err := fa.friendRelationCache.Set(ctx, secondUserID, firstUserID, relation, ttl); err != nil {
-		log.Printf("缓存好友关系失败：user=%s friend=%s error=%v", secondUserID, firstUserID, err)
+	participants := []string{record.ApplicantUserID, record.PeerUserID}
+	for _, message := range messages {
+		receiverID := record.ApplicantUserID
+		if message.SenderID == record.ApplicantUserID {
+			receiverID = record.PeerUserID
+		}
+		event := eventport.MessagePushEvent{
+			MessageID: message.MessageID, ConversationID: conversationID,
+			SenderID: message.SenderID, RecvID: receiverID, Seq: message.Seq,
+			ConvType: domainconversation.PrivateChat, MessageType: int(message.Type),
+			Content: message.Content, SendTime: message.SendTime,
+		}
+		for _, userID := range participants {
+			if err := fa.userDelivery.DeliverMessageToUser(userID, event); err != nil {
+				log.Printf("推送好友初始消息失败：message=%s user=%s error=%v", message.MessageID, userID, err)
+			}
+		}
 	}
 }
 

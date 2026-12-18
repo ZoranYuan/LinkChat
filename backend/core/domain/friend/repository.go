@@ -6,6 +6,7 @@ import (
 
 type FriendRepository interface {
 	Create(domains []Friend) error
+	DeletePair(ctx context.Context, userID, friendID string) error
 	FindFriendByUserIDAndFriendUserID(userID, friendID string) (*Friend, error)
 	ListFriendsByUserPairs(context.Context, []RelationPair) ([]*Friend, error)
 	ListFriendsByUserIDAndFriendUserIDs(

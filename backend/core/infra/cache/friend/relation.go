@@ -9,23 +9,24 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	friendcache "IM_backend/core/application/ports/cache/friend"
+	"IM_backend/core/infra/cache/shared"
 )
 
-type RelationCache struct {
+type FriendRelationCache struct {
 	client *redis.Client
 }
 
-var _ friendcache.RelationCache = (*RelationCache)(nil)
+var _ friendcache.FriendRelationCache = (*FriendRelationCache)(nil)
 
-func NewRelationCache(client *redis.Client) *RelationCache {
-	return &RelationCache{client: client}
+func NewFriendRelationCache(client *redis.Client) *FriendRelationCache {
+	return &FriendRelationCache{client: client}
 }
 
 func relationKey(userID, friendUserID string) string {
 	return "im:friend:relation:" + userID + ":" + friendUserID
 }
 
-func (c *RelationCache) Get(ctx context.Context, userID, friendUserID string) (*friendcache.Relation, bool, error) {
+func (c *FriendRelationCache) Get(ctx context.Context, userID, friendUserID string) (*friendcache.Relation, bool, error) {
 	data, err := c.client.Get(ctx, relationKey(userID, friendUserID)).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return nil, false, nil
@@ -40,14 +41,23 @@ func (c *RelationCache) Get(ctx context.Context, userID, friendUserID string) (*
 	return &relation, true, nil
 }
 
-func (c *RelationCache) Set(ctx context.Context, userID, friendUserID string, relation *friendcache.Relation, ttl time.Duration) error {
+func (c *FriendRelationCache) Set(ctx context.Context, userID, friendUserID string, relation *friendcache.Relation, ttl time.Duration, version string) error {
 	data, err := json.Marshal(relation)
 	if err != nil {
 		return err
 	}
-	return c.client.Set(ctx, relationKey(userID, friendUserID), data, ttl).Err()
+	return shared.CheckFill(shared.Fill(ctx, c.client, versionKey(userID, friendUserID), relationKey(userID, friendUserID), version, data, ttl))
 }
 
-func (c *RelationCache) Delete(ctx context.Context, userID, friendUserID string) error {
-	return c.client.Del(ctx, relationKey(userID, friendUserID)).Err()
+func (c *FriendRelationCache) Delete(ctx context.Context, userID, friendUserID string) error {
+	return shared.Invalidate(ctx, c.client, versionKey(userID, friendUserID), relationKey(userID, friendUserID), relationKey(friendUserID, userID))
+}
+func versionKey(a, b string) string {
+	if len(a) > len(b) || len(a) == len(b) && a > b {
+		a, b = b, a
+	}
+	return "im:perm:ver:friend:" + a + ":" + b
+}
+func (c *FriendRelationCache) Version(ctx context.Context, a, b string) (string, error) {
+	return shared.Version(ctx, c.client, versionKey(a, b))
 }
