@@ -38,8 +38,7 @@ type PublishMessage struct {
 }
 
 type Publisher interface {
-	Publish(ctx context.Context, topic string, eventType, eventID, partitionKey string, payload []byte) error
-	PublishBatch(ctx context.Context, msgs []PublishMessage) error
+	Publish(ctx context.Context, msgs ...PublishMessage) error
 }
 
 type NonRetryableError struct {

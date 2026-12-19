@@ -152,7 +152,18 @@ func (ma *MessageApplication) HandleSendMessage(ctx context.Context, conversatio
 		return entry, nil
 	}
 
-	if err := ma.messageProducer.Publish(ctx, ma.config.Kafka.Topics.MessageSendPersist, eventport.KafkaEventMessageSend, dto.ClientMessageID, conversationID, payload); err != nil {
+	err = ma.messageProducer.Publish(ctx, eventport.PublishMessage{
+		Topic:        ma.config.Kafka.Topics.MessageSendPersist,
+		EventType:    eventport.KafkaEventMessageSend,
+		EventID:      dto.ClientMessageID,
+		PartitionKey: conversationID,
+		Payload:      payload,
+		Route: eventport.MessageRoute{
+			ConvType:   domainconversation.ConvType(conversation.ConversationType),
+			ReceiverID: conversation.ReceiverID(dto.SenderID),
+		},
+	})
+	if err != nil {
 		return entry, fmt.Errorf("%w: %v", ErrMessagePublishUncertain, err)
 	}
 
@@ -211,13 +222,8 @@ func (ma *MessageApplication) authorizeSend(ctx context.Context, info *conversat
 		}
 		return ma.authorizeGroupSend(ctx, senderID, info.GroupID)
 	case domainconversation.PrivateChat:
-		var peerID string
-		switch senderID {
-		case info.UserID1:
-			peerID = info.UserID2
-		case info.UserID2:
-			peerID = info.UserID1
-		default:
+		peerID := info.ReceiverID(senderID)
+		if peerID == "" {
 			return ErrForbidden
 		}
 		return ma.isFriendPair(ctx, senderID, peerID)

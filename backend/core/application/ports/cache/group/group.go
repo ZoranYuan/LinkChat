@@ -19,14 +19,8 @@ type RecentMessageRange struct {
 	Covered bool // 是否连续覆盖 afterSeq 到本次缓存末尾。
 }
 
-const (
-	GroupActivityNormal = iota
-	GroupActivityWarn
-	GroupActivityActive
-)
-
 type GroupCache interface {
-	UpdateGroupActivity(ctx context.Context, groupID string, messageCount, onlineSessions int, at time.Time) (int, error)
+	WarmByActivity(ctx context.Context, ev eventport.MessagePushEvent, large bool) (bool, error)
 	ListMessageAfterSeq(ctx context.Context, conversationID string, afterSeq int64) (RecentMessageRange, error)
 	WarmRecentMessageEvents(ctx context.Context, conversationID string, events []eventport.MessagePushEvent) error
 	GetGroupIDByCode(ctx context.Context, code string) (string, error)

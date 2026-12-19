@@ -296,28 +296,31 @@ func (ma *MessageApplication) HandleReadMessage(
 	if conversationID == "" || lastReadSeq <= 0 {
 		return errors.New("已读上报参数无效")
 	}
-	if _, err := ma.findAuthorizedConversation(ctx, conversationID, userID); err != nil {
-		return err
-	}
-
-	payload, err := json.Marshal(eventport.ReadReceiptEvent{
-		UserID:         userID,
-		ConversationID: conversationID,
-		LastReadSeq:    lastReadSeq,
-	})
+	conversation, err := ma.findAuthorizedConversation(ctx, conversationID, userID)
 	if err != nil {
 		return err
 	}
 
-	topic := ma.config.Kafka.Topics.MessageReadReceipt
-	return ma.messageProducer.Publish(
-		ctx,
-		topic,
-		eventport.KafkaEventReadReceipt,
-		userID,
-		userID,
-		payload,
-	)
+	receipt := eventport.ReadReceiptEvent{
+		UserID:         userID,
+		ConversationID: conversationID,
+		LastReadSeq:    lastReadSeq,
+	}
+	payload, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	return ma.messageProducer.Publish(ctx, eventport.PublishMessage{
+		Topic:        ma.config.Kafka.Topics.MessageReadReceipt,
+		EventType:    eventport.KafkaEventReadReceipt,
+		EventID:      receipt.EventID(),
+		PartitionKey: userID,
+		Payload:      payload,
+		Route: eventport.MessageRoute{
+			ConvType:   domainconversation.ConvType(conversation.ConversationType),
+			ReceiverID: conversation.ReceiverID(userID),
+		},
+	})
 }
 
 // HandleGroupEntry 在用户进入群聊时固定个人未读范围，并在同一事务中推进已读水位；快照按用户和群聊共享，不区分设备。

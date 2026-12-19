@@ -260,7 +260,6 @@ func main() {
 	)
 	defer messageDelivery.Close(context.Background())
 	messageProducer := kafka.NewProducer(kafkaClient)
-	deadLetterWriter := kafka.NewDeadLetterWriter(messageProducer)
 	dispatcher := ws.NewDispatcher()
 
 	messageApplication := messageapp.NewMessageApplication(
@@ -287,32 +286,27 @@ func main() {
 	messageApplication.SetConversationApplication(conversationApplication)
 	messageApplication.SetUserDelivery(realtimeGateway)
 	messageSendHandler := messagesend.NewMessageHandler(
-		ctx, inboxRepository, txManager, cfg, conversationApplication, conversationRepository,
+		inboxRepository, txManager, cfg, conversationApplication, conversationRepository,
 		messageRepository, userConversationRepository, fileRepository, fileCache,
 		messageAttachmentsRepository, messageStickerRepository, idGenerator,
 		groupCache, groupApp, messageDelivery, messageCache, messageProducer,
 	)
-	messageRedisFillHandler := messagesend.NewMessageRedisFillHandler(messageCache, cfg)
-	messageTransferHandler := messagesend.NewMessageTransferHandler(conversationApplication, messageDelivery, groupCache, cfg)
+	messageRedisFillHandler := messagesend.NewMessageRedisFillHandler(messageCache, cfg, messageDelivery.OnlineGroupConnectionCount)
+	messageTransferHandler := messagesend.NewMessageTransferHandler(messageDelivery, groupCache, cfg)
 	readReceiptHandler := messageread.NewReadReceiptHandler(
-		cfg, inboxRepository, txManager, messageRepository,
+		inboxRepository, txManager,
 		conversationRepository, userConversationRepository, realtimeGateway,
 	)
 
 	consumerCtx, stopConsume := context.WithCancel(ctx)
 
-	messageConsumer, err := kafka.NewConsumer(
-		kafkaClient,
-		[]string{
-			cfg.Kafka.Topics.MessageSendPersist,
-			cfg.Kafka.Topics.MessageSendCache,
-			cfg.Kafka.Topics.MessageSendPush,
-			cfg.Kafka.Topics.MessageReadReceipt,
-		},
-		[]kafka.EventHandler{messageSendHandler, messageRedisFillHandler, messageTransferHandler, readReceiptHandler},
-		cfg.Kafka.Consumer,
-		deadLetterWriter,
-	)
+	topics := cfg.Kafka.Topics
+	messageConsumer, err := kafka.NewConsumer(kafkaClient, map[string]kafka.EventHandler{
+		topics.MessageSendPersist: messageSendHandler.ConsumePartition,
+		topics.MessageSendCache:   messageRedisFillHandler.ConsumePartition,
+		topics.MessageSendPush:    kafka.Each(messageTransferHandler.Handle),
+		topics.MessageReadReceipt: kafka.EachWithRetry(readReceiptHandler.Handle, cfg.Kafka.Consumer),
+	}, cfg.Kafka.Consumer)
 
 	if err != nil {
 		log.Fatal("创建消息消费组失败：", err)
@@ -427,15 +421,14 @@ func main() {
 		groupAgentGRPCServer.Stop()
 		<-grpcStopDone
 	}
-	// 关闭顺序：先停 Kafka 消费（停止入队）→ 等消费循环退出 → drain 攒批器（flush 在途消息）→
-	// 再关 WS 通道。这样在途的推送能在网关仍存活时送达，避免消息已落库但推送丢失。
+	// 先停止消费，未完成批次留给下一次消费，再关闭投递与网关。
 	stopConsume()
 	select {
 	case <-consumerDone:
 	case <-shutdownCtx.Done():
 		log.Printf("等待消息消费循环退出超时")
 	}
-	messageSendHandler.Drain()
+
 	messageDelivery.Close(shutdownCtx)
 	if err := realtimeGateway.Shutdown(shutdownCtx); err != nil {
 		log.Printf("等待 WebSocket 入站分发结束失败：%v", err)

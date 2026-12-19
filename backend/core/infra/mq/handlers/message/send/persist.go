@@ -1,7 +1,6 @@
 package send
 
 import (
-	messagecache "IM_backend/core/infra/cache/message"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +8,8 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/IBM/sarama"
 
 	"IM_backend/configs"
 	conversationapp "IM_backend/core/application/conversation"
@@ -24,6 +25,7 @@ import (
 	domainconversation "IM_backend/core/domain/conversation"
 	domainfile "IM_backend/core/domain/file"
 	domainmessage "IM_backend/core/domain/message"
+	messagecache "IM_backend/core/infra/cache/message"
 	"IM_backend/core/infra/metrics"
 	"IM_backend/core/infra/mq/handlers"
 	"IM_backend/core/infra/mq/kafka"
@@ -46,12 +48,11 @@ type MessageHandler struct {
 	idGenerator                  idport.Generator
 	groupCache                   groupcache.GroupCache
 	groupApplication             *groupapp.GroupApplication
-	batchAggregator              *batchAggregator
 	producer                     eventport.Publisher
 }
 
 func NewMessageHandler(
-	ctx context.Context,
+
 	inbox inboxport.InboxRepository,
 	txManager transaction.Manager,
 	config configs.Config,
@@ -83,6 +84,11 @@ func NewMessageHandler(
 		producer: producer,
 	}
 
+	return m
+}
+
+func (m *MessageHandler) ConsumePartition(ctx context.Context, in <-chan *sarama.ConsumerMessage, mark func(int64)) error {
+	config := m.config
 	batchSize := config.Kafka.Consumer.Batch.Size
 	if batchSize <= 0 {
 		batchSize = 500
@@ -91,35 +97,19 @@ func NewMessageHandler(
 	if flushInterval <= 0 {
 		flushInterval = 100 * time.Millisecond
 	}
-	m.batchAggregator = newBatchAggregator(ctx, batchSize, flushInterval, m.flushBatch)
-
-	return m
+	b := newBatchAggregator(ctx, batchSize, flushInterval, m.flushBatch)
+	return b.run(in, mark, func(r *sarama.ConsumerMessage) string { return string(r.Key) })
 }
 
 type pendingPublish struct {
+	route   eventport.MessageRoute
 	topic   string
 	key     string
 	payload any
 }
 
-func (m *MessageHandler) Topic() string { return m.config.Kafka.Topics.MessageSendPersist }
-
-func (m *MessageHandler) Handle(ctx context.Context, item *kafka.MessageItem) error {
-	m.batchAggregator.Submit(item)
-	return nil
-}
-
-func getHeaderFromConsumeMessage(item *kafka.MessageItem, key string) string {
-	for _, h := range item.Record.Headers {
-		if h != nil && string(h.Key) == key {
-			return string(h.Value)
-		}
-	}
-	return ""
-}
-
 func (m *MessageHandler) buildResendPending(
-	ctx context.Context, dto *message.SendMessageDTO, cid, hash string,
+	ctx context.Context, dto *message.SendMessageDTO, cid, hash, convID string, route eventport.MessageRoute,
 ) ([]pendingPublish, error) {
 	msg, err := m.messageRepository.FindMessageBySenderIDAndClientMsgID(ctx, dto.SenderID, cid)
 	if err != nil {
@@ -150,51 +140,64 @@ func (m *MessageHandler) buildResendPending(
 		}
 	}
 
-	return []pendingPublish{
-		{topic: m.config.Kafka.Topics.MessageSendCache, key: cid, payload: entry},
-	}, nil
+	// 幂等哈希不含会话 ID。同一客户端 ID 跨会话重用时，禁止拿新路由补发旧正文。
+	if msg.ConversationID != convID || msg.SenderID != dto.SenderID {
+		return nil, nil
+	}
+	out := []pendingPublish{{route: route, topic: m.config.Kafka.Topics.MessageSendCache, key: cid, payload: entry}}
+	// 上次事务可能已提交而批量发布 只成功一部分，使用已入库的消息 ID 和序号补投。
+	if msg.Status == domainmessage.Normal {
+		out = append(out, pendingPublish{route: route, topic: m.config.Kafka.Topics.MessageSendPush, key: msg.MessageID, payload: transferPayload{
+			MessageID: msg.MessageID, ConvID: msg.ConversationID, SenderID: msg.SenderID, Seq: msg.Seq,
+			Type: int(msg.Type), Content: msg.Content, SendTime: msg.SendTime, AttachmentID: entry.AttachmentID,
+			ClientMsgID: cid, StickerID: dto.StickerID, PackID: dto.PackID,
+		}})
+	}
+	return out, nil
 }
 
-func (m *MessageHandler) flushBatch(ctx context.Context, convID string, items []*kafka.MessageItem) {
+func (m *MessageHandler) flushBatch(ctx context.Context, convID string, items []*batchItem) error {
 
-	var validItems []*kafka.MessageItem
+	var validItems []*batchItem
 
 	for _, item := range items {
 		var probe message.SendMessageDTO
 		if err := json.Unmarshal(item.Record.Value, &probe); err != nil {
 			log.Printf("毒消息跳过：topic=%s partition=%d offset=%d err=%v",
 				item.Record.Topic, item.Record.Partition, item.Record.Offset, err)
-			item.Complete()
 			continue
 		}
+		headers, ok := kafka.ParseHeaders(item.Record, probe.SenderID, eventport.KafkaEventMessageSend)
+		if !ok {
+			log.Printf("跳过无效入库事件头 partition=%d offset=%d", item.Record.Partition, item.Record.Offset)
+			continue
+		}
+		item.Headers = headers
 		validItems = append(validItems, item)
 	}
 
 	if len(validItems) == 0 {
-		return
+		return nil
 	}
 
-	m.persistItems(ctx, convID, validItems, true)
+	return m.persistItems(ctx, convID, validItems, true)
 }
 
 // 逐条降级复用相同的事务和附件校验，避免批量失败后写出没有附件的消息。
-func (m *MessageHandler) persistItems(ctx context.Context, convID string, validItems []*kafka.MessageItem, allowFallback bool) {
+func (m *MessageHandler) persistItems(ctx context.Context, convID string, validItems []*batchItem, allowFallback bool) error {
 	ids := make([]string, len(validItems))
 	hashOf := make(map[string]string, len(validItems))
 
 	for i, item := range validItems {
-		ids[i] = getHeaderFromConsumeMessage(item, "event_id")
-		if ids[i] == "" {
-			continue
-		}
+		ids[i] = item.Headers.EventID
 		sum := sha256.Sum256(item.Record.Value)
 		hashOf[ids[i]] = hex.EncodeToString(sum[:])
 	}
 
 	// 事务内收集待投递和待回填缓存，事务提交后统一发
 	var pending []pendingPublish
-	var duplicates []*kafka.MessageItem
-	var conflicts []*kafka.MessageItem
+	var duplicates []*batchItem
+	var conflicts []*batchItem
 
 	txStartedAt := time.Now()
 	err := m.txManager.WithinTransaction(ctx, func(tx any) error {
@@ -204,9 +207,9 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 			return err
 		}
 
-		fresh := make([]*kafka.MessageItem, 0, len(validItems))
+		fresh := make([]*batchItem, 0, len(validItems))
 		for _, item := range validItems {
-			id := getHeaderFromConsumeMessage(item, "event_id")
+			id := item.Headers.EventID
 			switch old, found := existing[id]; {
 			case !found:
 				fresh = append(fresh, item)
@@ -225,7 +228,7 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 
 		reqs := make([]inboxport.CreateRequest, 0, len(fresh))
 		for _, item := range fresh {
-			id := getHeaderFromConsumeMessage(item, "event_id")
+			id := item.Headers.EventID
 			reqs = append(reqs, inboxport.CreateRequest{
 				EventType: eventport.KafkaEventMessageSend, EventID: id, RequestHash: hashOf[id],
 			})
@@ -256,7 +259,7 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 			msg := domainmessage.NewMessage(mid, convID, dto.SenderID, 0,
 				domainmessage.MessageType(dto.Type), dto.Content)
 			// 消息的 event_id 就是 clientMsgID
-			cid := getHeaderFromConsumeMessage(item, "event_id")
+			cid := item.Headers.EventID
 			msg.ClientMsgID = &cid
 			messages = append(messages, msg)
 
@@ -293,10 +296,12 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 				readSeq[msg.SenderID] = msg.Seq
 			}
 
-			cid := getHeaderFromConsumeMessage(fresh[i], "event_id")
+			cid := fresh[i].Headers.EventID
+			route := fresh[i].Headers.Route
 
 			pending = append(pending,
 				pendingPublish{
+					route: route,
 					topic: m.config.Kafka.Topics.MessageSendCache,
 					key:   cid,
 					payload: messagecache.DedupEntry{
@@ -312,6 +317,7 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 					},
 				},
 				pendingPublish{
+					route: route,
 					topic: m.config.Kafka.Topics.MessageSendPush,
 					key:   msg.MessageID,
 					payload: transferPayload{
@@ -369,36 +375,35 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 	})
 	metrics.ObserveKafkaDBTransaction("flush_batch", len(validItems), txStartedAt, err)
 	if err != nil {
-		if !allowFallback {
-			item := validItems[0]
-			log.Printf("逐条落库失败：clientMsgID=%s err=%v", getHeaderFromConsumeMessage(item, "event_id"), err)
-			item.Complete()
-			return
+		if !allowFallback || len(validItems) == 1 || ctx.Err() != nil {
+			return err
 		}
-		log.Printf("批落库失败，降级逐条：conv=%s n=%d err=%v", convID, len(validItems), err)
+		log.Printf("批落库失败，逐条降级：conv=%s n=%d err=%v", convID, len(validItems), err)
 		for _, item := range validItems {
-			m.persistItems(ctx, convID, []*kafka.MessageItem{item}, false)
+			if err := m.persistItems(ctx, convID, []*batchItem{item}, false); err != nil {
+				return err
+			}
 		}
-		return
+		return nil
 	}
 
 	// 处理冲突， 直接告警，不能影响数据库已经成功的状态，后续可以进一步处理，比如设置一些防御的 redis 缓存
 	for _, item := range conflicts {
 		log.Printf("消息内容冲突，跳过：clientMsgID=%s topic=%s offset=%d",
-			getHeaderFromConsumeMessage(item, "event_id"), item.Record.Topic, item.Record.Offset)
+			item.Headers.EventID, item.Record.Topic, item.Record.Offset)
 	}
 
 	// 处理重复
 	for _, item := range duplicates {
 		var dto message.SendMessageDTO
 		if err := json.Unmarshal(item.Record.Value, &dto); err != nil {
-			continue
+			return err
 		}
-		cid := getHeaderFromConsumeMessage(item, "event_id")
-		extra, err := m.buildResendPending(ctx, &dto, cid, hashOf[cid])
+		cid := item.Headers.EventID
+		extra, err := m.buildResendPending(ctx, &dto, cid, hashOf[cid], convID, item.Headers.Route)
 		if err != nil {
 			log.Printf("duplicate 回填失败：clientMsgID=%s err=%v", cid, err)
-			continue
+			return err
 		}
 		pending = append(pending, extra...)
 	}
@@ -410,9 +415,10 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 		body, err := json.Marshal(p.payload)
 		if err != nil {
 			log.Printf("序列化投递失败：topic=%s key=%s err=%v", p.topic, p.key, err)
-			continue
+			return err
 		}
 		emsgs = append(emsgs, eventport.PublishMessage{
+			Route:        p.route,
 			Topic:        p.topic,
 			EventType:    eventport.KafkaEventMessageSend,
 			EventID:      p.key,
@@ -421,18 +427,13 @@ func (m *MessageHandler) persistItems(ctx context.Context, convID string, validI
 		})
 	}
 
-	if err := m.producer.PublishBatch(ctx, emsgs); err != nil {
+	if err := m.producer.Publish(ctx, emsgs...); err != nil {
 		log.Printf("批量投递失败：n=%d err=%v", len(emsgs), err)
+		return err
 	}
 
 	metrics.KafkaPublishBatchDuration.Observe(time.Since(publishStartedAt).Seconds())
 	metrics.KafkaPublishBatchMessages.Observe(float64(len(pending)))
 
-	for _, item := range validItems {
-		item.Complete()
-	}
-}
-
-func (m *MessageHandler) Drain() {
-	m.batchAggregator.Drain()
+	return nil
 }

@@ -36,29 +36,6 @@ func NewGroupCache(rb *redis.Client, config configs.Config) *GroupCache {
 	}
 }
 
-type activitySettings struct {
-	bucketSeconds    int64
-	windowBuckets    int
-	keyTTLSeconds    int64
-	warnFanoutWork   int64
-	activeFanoutWork int64
-}
-
-func (rc *GroupCache) activitySettings() (activitySettings, error) {
-	config := rc.config.Message
-	// 向上取整
-	windowBuckets := (config.GroupActivityWindowSeconds + config.GroupActivityBucketSeconds - 1) /
-		config.GroupActivityBucketSeconds
-
-	return activitySettings{
-		bucketSeconds:    int64(config.GroupActivityBucketSeconds),
-		windowBuckets:    windowBuckets,
-		keyTTLSeconds:    int64(config.GroupActivityKeyTTLSeconds),
-		warnFanoutWork:   int64(config.GroupActivityWarnFanoutWork),
-		activeFanoutWork: int64(config.GroupActivityActiveFanoutWork),
-	}, nil
-}
-
 func (rc *GroupCache) randCode(count int) (string, error) {
 	letters := "0123456789"
 
@@ -77,52 +54,32 @@ func (rc *GroupCache) randCode(count int) (string, error) {
 	return string(b), nil
 }
 
-func (rc *GroupCache) UpdateGroupActivity(ctx context.Context, groupID string, messageCount, onlineSessions int, at time.Time) (int, error) {
-	settings, err := rc.activitySettings()
-	if err != nil {
-		return groupcache.GroupActivityNormal, err
+// 只读 Backfill 生成的等级。人数达到大群阈值时不等待异步统计。
+var warmByActivityScript = redis.NewScript(`
+local level = tonumber(redis.call('HGET', KEYS[1], 'level')) or 0
+local large = ARGV[1] == '1'
+if large or level >= 1 then
+    redis.call('ZREMRANGEBYSCORE', KEYS[2], ARGV[2], ARGV[2])
+    redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
+    redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -tonumber(ARGV[4])-1)
+    redis.call('PEXPIRE', KEYS[2], ARGV[5])
+end
+if large or level >= 2 then return 1 end
+return 0
+`)
+
+func (rc *GroupCache) WarmByActivity(ctx context.Context, ev eventport.MessagePushEvent, large bool) (bool, error) {
+	recent := rc.config.Cache.GroupMessages
+	if ev.RecvID == "" || ev.ConversationID == "" || ev.Seq <= 0 || recent.MaxEntries <= 0 || recent.TTLSeconds <= 0 {
+		return false, errors.New("invalid group message or cache settings")
 	}
-	currentBucket := at.Unix() / settings.bucketSeconds
-	const script = `
-		redis.call('HINCRBY', KEYS[1], ARGV[1], ARGV[4])
-		redis.call('HEXPIRE', KEYS[1], ARGV[3], 'FIELDS', 1, ARGV[1])
-		local current = tonumber(ARGV[1])
-		local windowBuckets = tonumber(ARGV[2])
-
-		local fields = {}
-		for offset = 0, windowBuckets - 1 do
-			fields[#fields + 1] = tostring(current - offset)
-		end
-
-		local values = redis.call('HMGET', KEYS[1], unpack(fields))
-		local total = 0
-		for _, value in ipairs(values) do
-			if value then total = total + tonumber(value) end
-		end
-		redis.call('EXPIRE', KEYS[1], ARGV[3])
-		local fanoutWork = total * tonumber(ARGV[5])
-		local warmThreshold = tonumber(ARGV[6])
-		local activateThreshold = tonumber(ARGV[7])
-		if fanoutWork > activateThreshold then
-			return 2
-		end
-		if fanoutWork > warmThreshold then
-			return 1
-		end
-		return 0
-	`
-	return rc.store.Client().Eval(
-		ctx,
-		script,
-		[]string{ActivateLevelKey(groupID)},
-		currentBucket,
-		settings.windowBuckets,
-		settings.keyTTLSeconds,
-		messageCount,
-		onlineSessions,
-		settings.warnFanoutWork,
-		settings.activeFanoutWork,
-	).Int()
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return false, err
+	}
+	ttl := sharedcache.Jitter(time.Duration(recent.TTLSeconds) * time.Second)
+	result, err := warmByActivityScript.Run(ctx, rc.store.Client(), []string{ActivateLevelKey(ev.RecvID), RecentMessageSeqKey(ev.ConversationID)}, large, ev.Seq, data, recent.MaxEntries, ttl.Milliseconds()).Int()
+	return result == 1, err
 }
 
 // WarmRecentMessageEvents 批量回填近期消息缓存。
