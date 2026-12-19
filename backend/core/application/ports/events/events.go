@@ -3,11 +3,33 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	domainconversation "IM_backend/core/domain/conversation"
 )
 
+const (
+	EventTypeHeader        = "event_type"
+	EventIDHeader          = "event_id"
+	ConversationTypeHeader = "conversation_type"
+	ReceiverIDHeader       = "receiver_id"
+)
+
+// MessageRoute 由发送服务鉴权后生成，随 Kafka Header 传输，不参与正文哈希。
+type MessageRoute struct {
+	ConvType   domainconversation.ConvType
+	ReceiverID string
+}
+
+func (r MessageRoute) GroupID() string {
+	if r.ConvType == domainconversation.GroupChat {
+		return r.ReceiverID
+	}
+	return ""
+}
+
 type PublishMessage struct {
+	Route        MessageRoute
 	Topic        string
 	EventType    string
 	EventID      string
@@ -104,4 +126,9 @@ type ReadReceiptEvent struct {
 	UserID         string `json:"userId"`
 	ConversationID string `json:"conversationId"`
 	LastReadSeq    int64  `json:"lastReadSeq"`
+}
+
+// EventID 与已读回执 Inbox 的幂等键保持一致。
+func (e ReadReceiptEvent) EventID() string {
+	return fmt.Sprintf("%s:%s:%d", e.UserID, e.ConversationID, e.LastReadSeq)
 }
