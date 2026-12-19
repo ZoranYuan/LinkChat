@@ -16,7 +16,7 @@ LinkChat 是一个基于 **Go + Kafka + Redis + MySQL + gRPC + WebSocket** 从 0
 
 ### 2. 消息可靠投递与攒批落库（不丢、不重、有序）
 - **全链路防重与保序**：入口通过 **Redis Lua 脚本**做幂等去重后投递 Kafka；以**会话 ID 作为 Partition Key** 保证同会话消息严格有序；消费端通过 **MySQL Inbox 唯一键**兜底防重。
-- **Kafka 4 Topic 异步解耦**：拆分为 `message.send.persist`（持久化）、`message.send.cache`（缓存回填）、`message.send.push`（实时推送）、`message.read.receipt`（已读回执），并内置**死信队列（DLT）写入与重放机制**。
+- **Kafka 4 Topic 异步解耦**：拆分为 `message.send.persist`（持久化）、`message.send.cache`（缓存回填）、`message.send.push`（实时推送）、`message.read.receipt`（已读回执）。已读回执遇到瞬时故障时退避重试，重试耗尽后等待重投，无法重试的回执记录日志后跳过。
 - **事务攒批落库与降级**：按 **500 条 / 100ms** 聚合批量入库，大幅减少网络 RTT 与 InnoDB `fsync` 刷盘开销；批量失败时自动降级为逐条入库。实测单条事务均摊开销由 **10.3ms 降至 0.16ms**。
 - **优雅停机顺序**：按 `HTTP -> gRPC -> Kafka Consumer -> Drain 攒批器 -> Delivery -> WS 网关 -> 后台清理 Worker` 严格顺序关闭，防止在途消息丢失。
 
@@ -58,7 +58,7 @@ LinkChat/
 │       ├── infra/                  # 基础设施实现
 │       │   ├── cache/              # Redis 缓存（去重、群活跃度分桶、未读快照等）
 │       │   ├── database/           # MySQL/GORM 仓储、Inbox 幂等表、事务管理
-│       │   ├── mq/                 # Kafka 生产/消费、攒批落库、推拉分发、DLT 重放
+│       │   ├── mq/                 # Kafka 生产/消费、攒批落库、推拉分发、回执重试
 │       │   ├── storage/minio/      # MinIO 对象存储与分片上传
 │       │   ├── ratelimit/          # Redis 分布式限流
 │       │   ├── security/           # JWT 与密码哈希
