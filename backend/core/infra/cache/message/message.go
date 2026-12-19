@@ -139,8 +139,23 @@ func (c *MessageCache) UpdateDedupEntries(ctx context.Context, entries map[strin
 	pipe := c.client.Pipeline()
 	now := time.Now().UnixMilli()
 	for key, entry := range entries {
-		pipe.Eval(ctx, updateDedupScript, []string{key}, entry.MessageID, entry.RequestHash, entry.Status, now, entry.Seq, entry.AttachmentID, entry.Error, shared.Jitter(ttl).Milliseconds())
+		queueDedup(ctx, pipe, key, entry, now, ttl)
 	}
 	_, err := pipe.Exec(ctx)
 	return err
+}
+
+func queueDedup(ctx context.Context, pipe redis.Pipeliner, key string, entry DedupEntry, now int64, ttl time.Duration) {
+	pipe.Eval(
+		ctx,
+		updateDedupScript,
+		[]string{key},
+		entry.MessageID,
+		entry.RequestHash,
+		entry.Status,
+		now, entry.Seq,
+		entry.AttachmentID,
+		entry.Error,
+		shared.Jitter(ttl).Milliseconds(),
+	)
 }
